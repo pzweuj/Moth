@@ -118,7 +118,9 @@ for image in args.images:
             end_phase("first_scan" if not scan else f"repeat_{scan}", started, first_sample)
 
         publications = request("/api/v1/browse")["publications"]
+        assert len(publications) == status["total"]
         epub = next(book for book in publications if book["filename"] == "book-0000.epub")
+        txt = next(book for book in publications if book["source_format"] == "txt")
         cbz = next(book for book in publications if book["source_format"] == "cbz")
         mobi = next(book for book in publications if book["source_format"] == "mobi")
         cookie_header = "; ".join(f"{cookie.name}={cookie.value}" for cookie in cookies)
@@ -128,10 +130,12 @@ for image in args.images:
             with urllib.request.urlopen(req, timeout=120) as response:
                 count = 0
                 while chunk := response.read(64 * 1024): count += len(chunk)
-                assert count == int(response.headers.get("Content-Length", count))
+                assert count > 0 and count == int(response.headers.get("Content-Length", count))
                 return count
 
         started, first_sample = time.monotonic(), len(samples)
+        chapter = request(f"/api/v1/publications/{txt['id']}/chapters/0")
+        assert chapter["text"] and chapter["character_count"] > 0
         request(f"/api/v1/publications/{cbz['id']}")
         request(f"/api/v1/publications/{mobi['id']}/conversion", "POST")
         paths = [f"/api/v1/publications/{epub['id']}/file"] * 4
@@ -139,7 +143,12 @@ for image in args.images:
         paths += [f"/api/v1/publications/{cbz['id']}/pages/{page}/thumbnail" for page in range(8)]
         with ThreadPoolExecutor(max_workers=8) as pool:
             report["reading_bytes"] = sum(pool.map(consume, paths))
-        while request(f"/api/v1/publications/{mobi['id']}/conversion")["status"] == "preparing": time.sleep(0.2)
+        deadline = time.monotonic() + 120
+        while (conversion := request(f"/api/v1/publications/{mobi['id']}/conversion"))["status"] == "preparing":
+            if time.monotonic() > deadline:
+                raise TimeoutError("MOBI conversion did not complete")
+            time.sleep(0.2)
+        assert conversion["status"] == "ready", conversion
         consume(f"/api/v1/publications/{mobi['id']}/file")
         end_phase("reading_and_exit", started, first_sample)
         repeated = [phase["idle"][str(idle_seconds[-1])] for phase in phases[1:4]]

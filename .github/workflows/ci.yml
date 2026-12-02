@@ -73,7 +73,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker compose config
-      - run: docker compose build
+      - run: docker build -t moth:dev .
       - run: python3 scripts/container-smoke.py
       - uses: actions/upload-artifact@v4
         if: always()

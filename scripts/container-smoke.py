@@ -74,7 +74,6 @@ try:
     credentials = {"username": "smoke", "password": secrets.token_hex(16)}
     request("/api/v1/setup", "POST", credentials, 201)
     request("/api/v1/setup", "POST", credentials, 409)
-    request("/api/v1/session", "POST", {**credentials, "password": "incorrect-password"}, 401)
     request("/api/v1/session", "POST", credentials, 204)
     assert request("/api/v1/session")["authenticated"] is True
     session = next(c for c in cookies if c.name == "moth_session")
@@ -100,6 +99,7 @@ try:
     assert request("/api/v1/session")["authenticated"] is True
     assert (RUN / "data" / "write-check").exists()
     request("/api/v1/session", "DELETE", status=204)
+    request("/api/v1/session", "POST", {**credentials, "password": "incorrect-password"}, 401)
     assert request("/api/v1/session")["authenticated"] is False
     started = time.monotonic()
     compose("stop", "-t", "10", "moth")

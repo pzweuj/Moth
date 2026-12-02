@@ -19,22 +19,23 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates crates
 COPY migrations migrations
-RUN cargo build --release -p moth-server
+# Link the server with glibc so the Alpine runtime only supplies the shell and tools.
+RUN target="$(rustc -vV | sed -n 's/^host: //p')" \
+    && RUSTFLAGS="-C target-feature=+crt-static" CARGO_PROFILE_RELEASE_STRIP=symbols \
+       cargo build --locked --release --target "$target" -p moth-server \
+    && cp "target/$target/release/moth-server" /src/moth-server \
+    && ! readelf -l /src/moth-server | grep -q INTERP
 
-FROM debian:bookworm-slim AS runtime
+FROM alpine:3.23 AS runtime
 
-RUN apt-get update \
-    && apt-get install --no-install-recommends --yes ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/*
-
-RUN groupadd --system --gid 10001 moth \
-    && useradd --system --uid 10001 --gid 10001 --home-dir /nonexistent --no-create-home moth \
+RUN apk add --no-cache ca-certificates curl \
+    && addgroup -S -g 10001 moth \
+    && adduser -S -D -H -u 10001 -G moth -h /nonexistent moth \
     && mkdir -p /app/web /data /books \
     && chown -R moth:moth /app /data /books
 
-COPY --from=server-builder /src/target/release/moth-server /app/moth-server
-COPY --from=web-builder /src/web/dist /app/web
-RUN chown -R moth:moth /app
+COPY --from=server-builder --chown=moth:moth /src/moth-server /app/moth-server
+COPY --from=web-builder --chown=moth:moth /src/web/dist /app/web
 
 ENV MOTH_BIND_ADDR=0.0.0.0:8080 \
     MALLOC_ARENA_MAX=2 \
