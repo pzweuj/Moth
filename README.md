@@ -76,10 +76,11 @@ books/漫画/hide
 
 ## Docker Compose
 
-准备一个数据目录和一个书库目录：
+准备一个数据目录和一个书库目录（容器默认以非特权用户 `moth` `10001:10001` 运行，请确保 `./data` 可由该用户写入）：
 
 ~~~
 mkdir -p data books
+sudo chown -R 10001:10001 data
 ~~~
 
 推荐使用 docker compose 安装
@@ -87,7 +88,6 @@ mkdir -p data books
 services:
   moth:
     image: ghcr.io/pzweuj/moth:latest
-    user: "0:0"
     ports:
       - "8080:8080"
     volumes:

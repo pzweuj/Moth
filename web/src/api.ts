@@ -61,10 +61,21 @@ export type ChapterContent = { idx: number; title: string; text: string; encodin
 export type ConversionResponse = { status: "pending" | "preparing" | "ready" | "failed" | "not_required"; file_url?: string; error?: string };
 export type ScanStatus = { scanning: boolean; discovery_complete: boolean; processed: number; total: number; errors: number; message: string };
 
+export const SESSION_EXPIRED_EVENT = "moth-session-expired";
+
 export class ApiError extends Error {
   status: number;
   code: string;
   constructor(status: number, code: string, message: string) { super(message); this.name = "ApiError"; this.status = status; this.code = code; }
+}
+
+function requestPathname(input: RequestInfo | URL): string {
+  const raw = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+  try {
+    return new URL(raw, window.location.origin).pathname;
+  } catch {
+    return raw.split("?")[0] ?? raw;
+  }
 }
 
 export async function fetchWithTimeout(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
@@ -76,8 +87,16 @@ export async function fetchWithTimeout(input: RequestInfo | URL, init: RequestIn
     if (parentSignal.aborted) abort();
     else parentSignal.addEventListener("abort", abort, { once: true });
   }
-  try { return await fetch(input, { ...init, signal: controller.signal, credentials: "same-origin" }); }
-  finally {
+  try {
+    const response = await fetch(input, { ...init, signal: controller.signal, credentials: "same-origin" });
+    if (response.status === 401) {
+      const pathname = requestPathname(input);
+      if (pathname.startsWith("/api/v1/") && pathname !== "/api/v1/session") {
+        window.dispatchEvent(new CustomEvent(SESSION_EXPIRED_EVENT));
+      }
+    }
+    return response;
+  } finally {
     window.clearTimeout(timeout);
     parentSignal?.removeEventListener("abort", abort);
   }

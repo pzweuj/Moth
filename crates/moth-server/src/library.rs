@@ -1,7 +1,7 @@
 //! Filesystem-first indexing for one read-only book root.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::Metadata,
     io::{self, Cursor},
     path::{Path, PathBuf},
@@ -396,6 +396,13 @@ fn hidden_sql(path_column: &str, hidden_paths: &[String]) -> (String, Vec<String
     (sql, binds)
 }
 
+fn fts5_trigram_query(query_text: &str) -> Option<String> {
+    if query_text.chars().count() < 3 || query_text.contains('\0') {
+        return None;
+    }
+    Some(format!("\"{}\"", query_text.replace('"', "\"\"")))
+}
+
 async fn search_directories(
     db: &SqlitePool,
     query_text: &str,
@@ -410,24 +417,30 @@ async fn search_directories(
         "d.parent_id IN (SELECT id FROM directories WHERE parent_id=(SELECT id FROM directories WHERE relative_path=''))"
     };
     let (hidden_clause, hidden_binds) = hidden_sql("d.relative_path", hidden_paths);
-    let match_clause = "instr(lower(d.name), lower(?)) > 0";
-    let from = "FROM directories d LEFT JOIN directories parent ON parent.id=d.parent_id";
-    let where_clause = format!("WHERE {parent_clause} AND {match_clause}{hidden_clause}");
-    let total_sql = format!("SELECT COUNT(*) {from} {where_clause}");
-    let mut total_query = sqlx::query_scalar::<_, i64>(&total_sql).bind(query_text);
-    for bind in &hidden_binds {
-        total_query = total_query.bind(bind);
-    }
-    let total = total_query.fetch_one(db).await?;
+    let fts_query = fts5_trigram_query(query_text);
+    let (from, where_clause) = if fts_query.is_some() {
+        (
+            "FROM directories_fts f JOIN directories d ON d.id=f.rowid LEFT JOIN directories parent ON parent.id=d.parent_id",
+            format!("WHERE directories_fts MATCH ? AND {parent_clause}{hidden_clause}"),
+        )
+    } else {
+        (
+            "FROM directories d LEFT JOIN directories parent ON parent.id=d.parent_id",
+            format!("WHERE {parent_clause} AND instr(lower(d.name), lower(?)) > 0{hidden_clause}"),
+        )
+    };
+    let match_bind = fts_query.as_deref().unwrap_or(query_text);
+
     let data_sql = format!(
         "SELECT d.name,d.relative_path AS path,parent.relative_path AS parent_path,
                 (SELECT COUNT(*) FROM directories child WHERE child.parent_id=d.id) AS child_directory_count,
-                (SELECT COUNT(*) FROM publications p WHERE p.directory_id=d.id) AS publication_count
+                (SELECT COUNT(*) FROM publications p WHERE p.directory_id=d.id) AS publication_count,
+                COUNT(*) OVER() AS total_count
          {from} {where_clause}
          ORDER BY CASE WHEN lower(d.name)=lower(?) THEN 0 WHEN substr(lower(d.name),1,length(lower(?)))=lower(?) THEN 1 ELSE 2 END,
                   d.name COLLATE NOCASE,d.relative_path COLLATE NOCASE,d.id LIMIT ? OFFSET ?"
     );
-    let mut data_query = sqlx::query(&data_sql).bind(query_text);
+    let mut data_query = sqlx::query(&data_sql).bind(match_bind);
     for bind in &hidden_binds {
         data_query = data_query.bind(bind);
     }
@@ -436,6 +449,18 @@ async fn search_directories(
         .bind(query_text)
         .bind(query_text);
     let rows = data_query.bind(limit).bind(offset).fetch_all(db).await?;
+    let total = if let Some(first) = rows.first() {
+        first.try_get::<i64, _>("total_count")?
+    } else if offset == 0 {
+        0
+    } else {
+        let total_sql = format!("SELECT COUNT(*) {from} {where_clause}");
+        let mut total_query = sqlx::query_scalar::<_, i64>(&total_sql).bind(match_bind);
+        for bind in &hidden_binds {
+            total_query = total_query.bind(bind);
+        }
+        total_query.fetch_one(db).await?
+    };
     let items = rows
         .into_iter()
         .map(|row| {
@@ -463,27 +488,38 @@ async fn search_books(
     limit: i64,
 ) -> Result<SearchGroup<crate::books::PublicationSummary>, AppError> {
     let (hidden_clause, hidden_binds) = hidden_sql("d.relative_path", hidden_paths);
-    let from = "FROM publications p JOIN directories d ON d.id=p.directory_id LEFT JOIN reading_progress r ON r.publication_id=p.id";
-    let where_clause = format!(
-        "WHERE (instr(lower(p.title), lower(?)) > 0 OR instr(lower(p.filename), lower(?)) > 0){hidden_clause}"
-    );
-    let total_sql = format!("SELECT COUNT(*) {from} {where_clause}");
-    let mut total_query = sqlx::query_scalar::<_, i64>(&total_sql)
-        .bind(query_text)
-        .bind(query_text);
-    for bind in &hidden_binds {
-        total_query = total_query.bind(bind);
-    }
-    let total = total_query.fetch_one(db).await?;
+    let fts_query = fts5_trigram_query(query_text);
+    let (from, where_clause) = if fts_query.is_some() {
+        (
+            "FROM publications_fts f JOIN publications p ON p.id=f.rowid JOIN directories d ON d.id=p.directory_id LEFT JOIN reading_progress r ON r.publication_id=p.id",
+            format!("WHERE publications_fts MATCH ?{hidden_clause}"),
+        )
+    } else {
+        (
+            "FROM publications p JOIN directories d ON d.id=p.directory_id LEFT JOIN reading_progress r ON r.publication_id=p.id",
+            format!(
+                "WHERE (instr(lower(p.title), lower(?)) > 0 OR instr(lower(p.filename), lower(?)) > 0 OR instr(lower(COALESCE(p.author, '')), lower(?)) > 0){hidden_clause}"
+            ),
+        )
+    };
     let data_sql = format!(
-        "SELECT p.id,p.title,p.author,p.format,p.sha256,p.file_size,p.filename,p.parse_status,p.has_cover,d.relative_path,COALESCE(r.progress,0.0) AS progress
+        "SELECT p.id,p.title,p.author,p.format,p.sha256,p.file_size,p.filename,p.parse_status,p.has_cover,d.relative_path,COALESCE(r.progress,0.0) AS progress,
+                COUNT(*) OVER() AS total_count
          {from} {where_clause}
          ORDER BY CASE WHEN lower(p.title)=lower(?) OR lower(p.filename)=lower(?) THEN 0
                        WHEN substr(lower(p.title),1,length(lower(?)))=lower(?)
                          OR substr(lower(p.filename),1,length(lower(?)))=lower(?) THEN 1 ELSE 2 END,
                   p.title COLLATE NOCASE,p.filename COLLATE NOCASE,d.relative_path COLLATE NOCASE,p.id LIMIT ? OFFSET ?"
     );
-    let mut data_query = sqlx::query(&data_sql).bind(query_text).bind(query_text);
+    let mut data_query = sqlx::query(&data_sql);
+    if let Some(ref fts) = fts_query {
+        data_query = data_query.bind(fts);
+    } else {
+        data_query = data_query
+            .bind(query_text)
+            .bind(query_text)
+            .bind(query_text);
+    }
     for bind in &hidden_binds {
         data_query = data_query.bind(bind);
     }
@@ -495,6 +531,26 @@ async fn search_books(
         .bind(query_text)
         .bind(query_text);
     let rows = data_query.bind(limit).bind(offset).fetch_all(db).await?;
+    let total = if let Some(first) = rows.first() {
+        first.try_get::<i64, _>("total_count")?
+    } else if offset == 0 {
+        0
+    } else {
+        let total_sql = format!("SELECT COUNT(*) {from} {where_clause}");
+        let mut total_query = sqlx::query_scalar::<_, i64>(&total_sql);
+        if let Some(ref fts) = fts_query {
+            total_query = total_query.bind(fts);
+        } else {
+            total_query = total_query
+                .bind(query_text)
+                .bind(query_text)
+                .bind(query_text);
+        }
+        for bind in &hidden_binds {
+            total_query = total_query.bind(bind);
+        }
+        total_query.fetch_one(db).await?
+    };
     let items = rows
         .iter()
         .map(crate::books::summary_from_row)
@@ -558,6 +614,7 @@ async fn run_scan(state: &AppState, retry_failed: bool) -> Result<(), AppError> 
     let discovery = tokio::task::spawn_blocking(move || discover_files(&root, sender));
     let mut complete = true;
     let mut processed = 0_u64;
+    let mut dir_cache: HashMap<String, i64> = HashMap::new();
     while let Some(item) = receiver.recv().await {
         match item {
             Discovered::Directory(directory) => {
@@ -574,13 +631,15 @@ async fn run_scan(state: &AppState, retry_failed: bool) -> Result<(), AppError> 
                 let relative = directory.strip_prefix(root).map_err(|_| {
                     AppError::Validation("directory is outside book root".to_owned())
                 })?;
-                if let Err(error) = ensure_directory(&state.db, relative).await {
+                if let Err(error) =
+                    ensure_directory_cached(&state.db, relative, &mut dir_cache).await
+                {
                     complete = false;
                     state.scan_status.lock().await.message = error.to_string();
                 }
             }
             Discovered::File(file) => {
-                match index_file(state, &file, retry_failed).await {
+                match index_file(state, &file, retry_failed, &mut dir_cache).await {
                     Ok(Some(error)) => {
                         let mut status = state.scan_status.lock().await;
                         status.errors += 1;
@@ -702,6 +761,7 @@ async fn index_file(
     state: &AppState,
     path: &Path,
     retry_failed: bool,
+    dir_cache: &mut HashMap<String, i64>,
 ) -> Result<Option<String>, AppError> {
     let root = &state.config.books_dir;
     let relative = path
@@ -736,9 +796,10 @@ async fn index_file(
             return Ok(None);
         }
         let hash = hash_file_async(path).await?;
-        let directory = ensure_directory(
+        let directory = ensure_directory_cached(
             &state.db,
             Path::new(&relative).parent().unwrap_or(Path::new("")),
+            dir_cache,
         )
         .await?;
         if !reparse && row.try_get::<String, _>("sha256")? == hash {
@@ -790,9 +851,10 @@ async fn index_file(
             missing_candidates.push(candidate);
         }
     }
-    let directory = ensure_directory(
+    let directory = ensure_directory_cached(
         &state.db,
         Path::new(&relative).parent().unwrap_or(Path::new("")),
+        dir_cache,
     )
     .await?;
     if missing_candidates.len() == 1 {
@@ -1191,32 +1253,72 @@ fn write_cover(state: &AppState, content_version: &str, bytes: Vec<u8>) -> Cover
 }
 
 async fn ensure_directory(db: &SqlitePool, relative: &Path) -> Result<i64, AppError> {
-    sqlx::query("INSERT INTO directories (parent_id,name,relative_path,updated_at) VALUES (?,?,?,?) ON CONFLICT(relative_path) DO NOTHING")
-        .bind(None::<i64>).bind("书库").bind("").bind(now_unix()).execute(db).await?;
-    let root_id: i64 = sqlx::query_scalar("SELECT id FROM directories WHERE relative_path=''")
+    let mut cache = HashMap::new();
+    ensure_directory_cached(db, relative, &mut cache).await
+}
+
+async fn ensure_directory_cached(
+    db: &SqlitePool,
+    relative: &Path,
+    cache: &mut HashMap<String, i64>,
+) -> Result<i64, AppError> {
+    let components: Vec<String> = relative
+        .components()
+        .filter_map(|component| {
+            let name = component.as_os_str().to_string_lossy().into_owned();
+            (!name.is_empty()).then_some(name)
+        })
+        .collect();
+    let target_key = components.join("/");
+    if let Some(&id) = cache.get(&target_key) {
+        return Ok(id);
+    }
+
+    let now = now_unix();
+    let root_id = if let Some(&id) = cache.get("") {
+        id
+    } else {
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO directories (parent_id,name,relative_path,updated_at)
+             VALUES (NULL,'书库','',?)
+             ON CONFLICT(relative_path) DO UPDATE SET updated_at=excluded.updated_at
+             RETURNING id",
+        )
+        .bind(now)
         .fetch_one(db)
         .await?;
-    if relative.as_os_str().is_empty() {
+        cache.insert(String::new(), id);
+        id
+    };
+    if components.is_empty() {
         return Ok(root_id);
     }
+
     let mut parent_id = root_id;
     let mut current = String::new();
-    for component in relative.components() {
-        let name = component.as_os_str().to_string_lossy().to_string();
-        if name.is_empty() {
+    for name in components {
+        if !current.is_empty() {
+            current.push('/');
+        }
+        current.push_str(&name);
+        if let Some(&id) = cache.get(&current) {
+            parent_id = id;
             continue;
         }
-        current = if current.is_empty() {
-            name.clone()
-        } else {
-            format!("{current}/{name}")
-        };
-        sqlx::query("INSERT INTO directories (parent_id,name,relative_path,updated_at) VALUES (?,?,?,?) ON CONFLICT(relative_path) DO UPDATE SET name=excluded.name,parent_id=excluded.parent_id,updated_at=excluded.updated_at")
-            .bind(parent_id).bind(&name).bind(&current).bind(now_unix()).execute(db).await?;
-        parent_id = sqlx::query_scalar("SELECT id FROM directories WHERE relative_path=?")
-            .bind(&current)
-            .fetch_one(db)
-            .await?;
+        parent_id = sqlx::query_scalar(
+            "INSERT INTO directories (parent_id,name,relative_path,updated_at)
+             VALUES (?,?,?,?)
+             ON CONFLICT(relative_path) DO UPDATE SET
+               name=excluded.name,parent_id=excluded.parent_id,updated_at=excluded.updated_at
+             RETURNING id",
+        )
+        .bind(parent_id)
+        .bind(&name)
+        .bind(&current)
+        .bind(now)
+        .fetch_one(db)
+        .await?;
+        cache.insert(current.clone(), parent_id);
     }
     Ok(parent_id)
 }
@@ -1860,6 +1962,118 @@ mod tests {
             .await
             .expect("special search");
         assert_eq!(special.total, 0);
+    }
+
+    #[tokio::test]
+    async fn fts5_search_handles_unicode_authors_pagination_and_cascade_integrity() {
+        let (_temp, state) = test_state().await;
+
+        // Verify migration 0003 dropped the redundant index and created the progress index.
+        let redundant: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='text_chapters_lookup_idx'",
+        )
+        .fetch_one(&state.db)
+        .await
+        .expect("redundant index check");
+        assert_eq!(redundant, 0);
+        let progress_idx: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='reading_progress_updated_idx'",
+        )
+        .fetch_one(&state.db)
+        .await
+        .expect("progress index check");
+        assert_eq!(progress_idx, 1);
+
+        let series_id = ensure_directory(&state.db, Path::new("SciFi Shelf/Étoile Series"))
+            .await
+            .expect("series");
+        for (idx, (title, author, filename)) in [
+            ("Café Odyssey", Some("Jules Verne"), "cafe-01.epub"),
+            ("三体全集", Some("刘慈欣"), "santi-01.epub"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            sqlx::query(
+                "INSERT INTO publications (directory_id,relative_path,filename,format,title,author,file_size,mtime_ns,sha256,parse_status,added_at,updated_at)
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            )
+            .bind(series_id)
+            .bind(format!("SciFi Shelf/Étoile Series/{filename}"))
+            .bind(filename)
+            .bind("epub")
+            .bind(title)
+            .bind(author)
+            .bind(1_i64)
+            .bind(1_i64)
+            .bind(format!("hash-{idx}"))
+            .bind("ok")
+            .bind(1_i64)
+            .bind(1_i64)
+            .execute(&state.db)
+            .await
+            .expect("insert publication");
+        }
+
+        // >= 3-char queries exercise FTS5 trigram matching with Unicode case folding.
+        let dir_hits = search_directories(&state.db, "étoile", &[], false, 0, 20)
+            .await
+            .expect("unicode dir search");
+        assert_eq!(dir_hits.total, 1);
+        assert_eq!(dir_hits.items[0].name, "Étoile Series");
+
+        let cafe_hits = search_books(&state.db, "CAFÉ", &[], 0, 20)
+            .await
+            .expect("unicode book search");
+        assert_eq!(cafe_hits.total, 1);
+        assert_eq!(cafe_hits.items[0].title, "Café Odyssey");
+
+        let author_hits = search_books(&state.db, "刘慈欣", &[], 0, 20)
+            .await
+            .expect("author search");
+        assert_eq!(author_hits.total, 1);
+        assert_eq!(author_hits.items[0].title, "三体全集");
+
+        // Pagination past the end still reports accurate total.
+        let past_end = search_books(&state.db, "刘慈欣", &[], 10, 20)
+            .await
+            .expect("past end search");
+        assert_eq!(past_end.total, 1);
+        assert!(past_end.items.is_empty());
+        assert!(!past_end.has_more);
+
+        // Update and cascade-delete keep FTS5 tables consistent.
+        sqlx::query("UPDATE publications SET title='三体修订版' WHERE filename='santi-01.epub'")
+            .execute(&state.db)
+            .await
+            .expect("update title");
+        assert_eq!(
+            search_books(&state.db, "修订版", &[], 0, 20)
+                .await
+                .unwrap()
+                .total,
+            1
+        );
+        assert_eq!(
+            search_books(&state.db, "三体全集", &[], 0, 20)
+                .await
+                .unwrap()
+                .total,
+            0
+        );
+
+        sqlx::query("DELETE FROM directories WHERE relative_path='SciFi Shelf'")
+            .execute(&state.db)
+            .await
+            .expect("cascade delete shelf");
+        sqlx::query("INSERT INTO directories_fts(directories_fts) VALUES('integrity-check')")
+            .execute(&state.db)
+            .await
+            .expect("directories_fts integrity");
+        sqlx::query("INSERT INTO publications_fts(publications_fts) VALUES('integrity-check')")
+            .execute(&state.db)
+            .await
+            .expect("publications_fts integrity");
     }
 
     #[tokio::test]

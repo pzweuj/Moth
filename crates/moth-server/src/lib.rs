@@ -8,16 +8,19 @@ pub mod state;
 
 use axum::{
     Router,
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::{HeaderValue, Method, Request, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Json, Response},
     routing::{any, get},
 };
+use bytes::Bytes;
 use serde::Serialize;
 use tower_http::services::ServeDir;
 
 use crate::{error::AppError, state::AppState};
+
+const AUTH_BODY_LIMIT_BYTES: usize = 4 * 1024;
 
 #[derive(Debug, Serialize)]
 pub struct HealthResponse {
@@ -27,9 +30,7 @@ pub struct HealthResponse {
 }
 
 pub fn router(state: AppState) -> Router {
-    let api = Router::new()
-        .route("/health", get(health))
-        .route("/setup/status", get(auth::setup_status))
+    let auth_routes = Router::new()
         .route("/setup", axum::routing::post(auth::setup))
         .route(
             "/session",
@@ -37,6 +38,12 @@ pub fn router(state: AppState) -> Router {
                 .post(auth::login)
                 .delete(auth::logout),
         )
+        .layer(DefaultBodyLimit::max(AUTH_BODY_LIMIT_BYTES));
+
+    let api = Router::new()
+        .route("/health", get(health))
+        .route("/setup/status", get(auth::setup_status))
+        .merge(auth_routes)
         .route("/home", get(books::home))
         .route("/browse", get(library::browse))
         .route("/search", get(library::search))
@@ -62,36 +69,48 @@ pub fn router(state: AppState) -> Router {
         .fallback(api_not_found);
 
     let web_dir = state.config.web_dir.clone();
+    let sw_bytes = read_static_bytes(&web_dir.join("sw.js"));
+    let manifest_bytes = read_static_bytes(&web_dir.join("manifest.webmanifest"));
+    let favicon_bytes = read_static_bytes(&web_dir.join("favicon.svg"));
+    let index_bytes = read_static_bytes(&web_dir.join("index.html"));
+
     Router::new()
         .nest("/api/v1", api)
         .route("/api", any(api_not_found))
         .route("/api/{*path}", any(api_not_found))
         .route(
             "/sw.js",
-            get({
-                let path = web_dir.join("sw.js");
-                move || static_file(path.clone(), "application/javascript; charset=utf-8")
+            get(move || {
+                let body = sw_bytes.clone();
+                async move { cached_static_response(body, "application/javascript; charset=utf-8") }
             }),
         )
         .route(
             "/manifest.webmanifest",
-            get({
-                let path = web_dir.join("manifest.webmanifest");
-                move || static_file(path.clone(), "application/manifest+json")
+            get(move || {
+                let body = manifest_bytes.clone();
+                async move { cached_static_response(body, "application/manifest+json") }
             }),
         )
         .route(
             "/favicon.svg",
-            get({
-                let path = web_dir.join("favicon.svg");
-                move || static_file(path.clone(), "image/svg+xml")
+            get(move || {
+                let body = favicon_bytes.clone();
+                async move { cached_static_response(body, "image/svg+xml") }
             }),
         )
         .nest_service("/assets", ServeDir::new(web_dir.join("assets")))
-        .fallback(spa_fallback)
+        .fallback(move |request: Request<axum::body::Body>| {
+            let body = index_bytes.clone();
+            async move { spa_fallback(body, request) }
+        })
         .layer(middleware::from_fn(add_security_headers))
         .layer(middleware::from_fn(add_cache_headers))
         .with_state(state)
+}
+
+fn read_static_bytes(path: &std::path::Path) -> Option<Bytes> {
+    std::fs::read(path).ok().map(Bytes::from)
 }
 
 async fn health(State(state): State<AppState>) -> Result<Json<HealthResponse>, AppError> {
@@ -151,31 +170,28 @@ async fn add_security_headers(request: Request<axum::body::Body>, next: Next) ->
     response
 }
 
-async fn static_file(path: std::path::PathBuf, content_type: &'static str) -> Response {
-    match tokio::fs::read(path).await {
-        Ok(body) => Response::builder()
+fn cached_static_response(body: Option<Bytes>, content_type: &'static str) -> Response {
+    match body {
+        Some(body) => Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, content_type)
             .header(header::CACHE_CONTROL, "no-cache")
             .body(axum::body::Body::from(body))
             .expect("static response builder"),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
-async fn spa_fallback(
-    State(state): State<AppState>,
-    request: Request<axum::body::Body>,
-) -> Response {
+fn spa_fallback(body: Option<Bytes>, request: Request<axum::body::Body>) -> Response {
     if request.method() != Method::GET && request.method() != Method::HEAD {
         return StatusCode::NOT_FOUND.into_response();
     }
-    match tokio::fs::read(state.config.web_dir.join("index.html")).await {
-        Ok(body) => Response::builder()
+    match body {
+        Some(body) => Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
             .body(axum::body::Body::from(body))
             .expect("spa response builder"),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
     }
 }

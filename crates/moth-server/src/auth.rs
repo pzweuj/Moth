@@ -3,7 +3,7 @@ use argon2::{
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
 };
 use axum::{
-    extract::{FromRequestParts, Json, State, rejection::JsonRejection},
+    extract::{ConnectInfo, FromRequestParts, Json, State, rejection::JsonRejection},
     http::{StatusCode, header, request::Parts},
     response::IntoResponse,
 };
@@ -13,28 +13,37 @@ use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
-use std::time::{Duration, Instant};
+use std::{
+    collections::{HashMap, VecDeque},
+    convert::Infallible,
+    net::{IpAddr, SocketAddr},
+    time::{Duration, Instant},
+};
 use time::{Duration as CookieDuration, OffsetDateTime};
 
 use crate::{error::AppError, state::AppState};
 
 pub const SESSION_COOKIE: &str = "moth_session";
 const MIN_PASSWORD_CHARS: usize = 10;
+const MAX_PASSWORD_CHARS: usize = 256;
 const MAX_USERNAME_CHARS: usize = 64;
 /// Minimum gap between `last_used_at` refreshes for one session.
 const LAST_USED_REFRESH_SECS: i64 = 60;
+const IDLE_RESET_SECS: u64 = 900;
+const MAX_TRACKED_IPS: usize = 1024;
+const GLOBAL_FAILURE_WINDOW_SECS: u64 = 60;
+const GLOBAL_MAX_FAILURES_PER_WINDOW: usize = 10;
+const MAX_SESSION_LAST_USED_CACHE: usize = 256;
 
-/// Global to this single-user server: changing usernames or proxy headers
-/// must not create a fresh guessing budget. Rejected requests do not extend it.
 #[derive(Default)]
-pub struct LoginThrottle {
+struct ThrottleBucket {
     attempts: u32,
     last_attempt: Option<Instant>,
     next_attempt: Option<Instant>,
 }
 
-impl LoginThrottle {
-    fn admit(&mut self, now: Instant) -> Result<(), AppError> {
+impl ThrottleBucket {
+    fn check_cooldown(&self, now: Instant) -> Result<(), AppError> {
         if let Some(next) = self.next_attempt
             && next > now
         {
@@ -42,9 +51,14 @@ impl LoginThrottle {
                 next.duration_since(now).as_secs() + 1,
             ));
         }
+        Ok(())
+    }
+
+    fn admit(&mut self, now: Instant) -> Result<(), AppError> {
+        self.check_cooldown(now)?;
         if self
             .last_attempt
-            .is_some_and(|last| now.duration_since(last) >= Duration::from_secs(900))
+            .is_some_and(|last| now.duration_since(last) >= Duration::from_secs(IDLE_RESET_SECS))
         {
             self.attempts = 0;
         }
@@ -62,6 +76,159 @@ impl LoginThrottle {
     fn success(&mut self) {
         self.attempts = 0;
         // Keep the minimum interval, even for repeated successful logins.
+    }
+
+    fn is_idle(&self, now: Instant) -> bool {
+        self.last_attempt
+            .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(IDLE_RESET_SECS))
+    }
+}
+
+/// Dual-layer login rate limiter: per-source exponential backoff plus a
+/// sliding-window global cap for public sources. Loopback and private-network
+/// clients keep their own per-IP budget so an internet scanner cannot lock out
+/// the sole local user.
+#[derive(Default)]
+pub struct LoginThrottle {
+    fallback: ThrottleBucket,
+    per_ip: HashMap<IpAddr, ThrottleBucket>,
+    global_public: VecDeque<Instant>,
+}
+
+impl LoginThrottle {
+    #[cfg(test)]
+    fn admit(&mut self, now: Instant) -> Result<(), AppError> {
+        self.admit_ip(now, None)
+    }
+
+    fn admit_ip(&mut self, now: Instant, client_ip: Option<IpAddr>) -> Result<(), AppError> {
+        let Some(ip) = client_ip else {
+            return self.fallback.admit(now);
+        };
+
+        if let Some(bucket) = self.per_ip.get(&ip) {
+            bucket.check_cooldown(now)?;
+        }
+
+        let is_local = is_local_ip(ip);
+        if !is_local {
+            let window = Duration::from_secs(GLOBAL_FAILURE_WINDOW_SECS);
+            while let Some(&oldest) = self.global_public.front() {
+                if now.duration_since(oldest) >= window {
+                    self.global_public.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if self.global_public.len() >= GLOBAL_MAX_FAILURES_PER_WINDOW {
+                let retry_after = self
+                    .global_public
+                    .front()
+                    .map(|oldest| {
+                        window
+                            .saturating_sub(now.duration_since(*oldest))
+                            .as_secs()
+                            .saturating_add(1)
+                    })
+                    .unwrap_or(1);
+                return Err(AppError::LoginThrottled(retry_after));
+            }
+        }
+
+        if !self.per_ip.contains_key(&ip) && self.per_ip.len() >= MAX_TRACKED_IPS {
+            self.per_ip.retain(|_, bucket| !bucket.is_idle(now));
+            if self.per_ip.len() >= MAX_TRACKED_IPS
+                && let Some(oldest_ip) = self
+                    .per_ip
+                    .iter()
+                    .min_by_key(|(_, bucket)| bucket.last_attempt)
+                    .map(|(addr, _)| *addr)
+            {
+                self.per_ip.remove(&oldest_ip);
+            }
+        }
+
+        self.per_ip.entry(ip).or_default().admit(now)?;
+        if !is_local {
+            self.global_public.push_back(now);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn success(&mut self) {
+        self.success_ip(None);
+    }
+
+    fn success_ip(&mut self, client_ip: Option<IpAddr>) {
+        match client_ip {
+            None => self.fallback.success(),
+            Some(ip) => {
+                if let Some(bucket) = self.per_ip.get_mut(&ip) {
+                    bucket.success();
+                }
+                if !is_local_ip(ip) {
+                    self.global_public.pop_back();
+                }
+            }
+        }
+    }
+}
+
+fn is_local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_loopback() || v4.is_private() || v4.is_link_local())
+        }
+    }
+}
+
+/// Optional client IP extracted from `ConnectInfo<SocketAddr>`, honoring
+/// `X-Forwarded-For` / `X-Real-Ip` only when `MOTH_TRUST_PROXY=true` and the
+/// immediate peer is loopback or private.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ClientIp(pub Option<IpAddr>);
+
+impl FromRequestParts<AppState> for ClientIp {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let peer = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|info| info.0.ip());
+        if state.config.trust_proxy && peer.is_none_or(is_local_ip) {
+            if let Some(forwarded) = parts
+                .headers
+                .get("x-forwarded-for")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|raw| {
+                    raw.split(',')
+                        .rev()
+                        .find_map(|segment| segment.trim().parse::<IpAddr>().ok())
+                })
+            {
+                return Ok(Self(Some(forwarded)));
+            }
+            if let Some(real_ip) = parts
+                .headers
+                .get("x-real-ip")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|raw| raw.trim().parse::<IpAddr>().ok())
+            {
+                return Ok(Self(Some(real_ip)));
+            }
+        }
+        Ok(Self(peer))
     }
 }
 
@@ -101,6 +268,12 @@ pub async fn setup(
     State(state): State<AppState>,
     payload: Result<Json<Credentials>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
+    if user_exists(&state).await? {
+        return Err(AppError::Conflict {
+            code: "setup_completed",
+            message: "Moth has already been initialized",
+        });
+    }
     let Json(credentials) =
         payload.map_err(|_| AppError::Validation("Request body must be valid JSON".to_owned()))?;
     let credentials = validate_credentials(credentials)?;
@@ -113,10 +286,15 @@ pub async fn setup(
 
 pub async fn login(
     State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
     jar: CookieJar,
     payload: Result<Json<Credentials>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    state.login_throttle.lock().await.admit(Instant::now())?;
+    state
+        .login_throttle
+        .lock()
+        .await
+        .admit_ip(Instant::now(), client_ip)?;
     let Json(credentials) =
         payload.map_err(|_| AppError::Validation("Request body must be valid JSON".to_owned()))?;
     let credentials = validate_credentials(credentials)?;
@@ -124,7 +302,7 @@ pub async fn login(
         return Err(AppError::Unauthorized);
     }
 
-    state.login_throttle.lock().await.success();
+    state.login_throttle.lock().await.success_ip(client_ip);
 
     let token = create_session(&state).await?;
     let cookie = session_cookie(&state, &token);
@@ -170,9 +348,10 @@ pub fn validate_credentials(credentials: Credentials) -> Result<Credentials, App
         ));
     }
 
-    if credentials.password.chars().count() < MIN_PASSWORD_CHARS {
+    let password_chars = credentials.password.chars().count();
+    if !(MIN_PASSWORD_CHARS..=MAX_PASSWORD_CHARS).contains(&password_chars) {
         return Err(AppError::Validation(
-            "Password must contain at least 10 characters".to_owned(),
+            "Password must contain 10–256 characters".to_owned(),
         ));
     }
 
@@ -192,11 +371,34 @@ async fn user_exists(state: &AppState) -> Result<bool, AppError> {
 }
 
 async fn create_user(state: &AppState, credentials: &Credentials) -> Result<(), AppError> {
-    // Argon2 is deliberately slow; hash off the async runtime.
+    if user_exists(state).await? {
+        return Err(AppError::Conflict {
+            code: "setup_completed",
+            message: "Moth has already been initialized",
+        });
+    }
+    let permit = state
+        .login_verifications
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| AppError::LoginThrottled(1))?;
+    if user_exists(state).await? {
+        return Err(AppError::Conflict {
+            code: "setup_completed",
+            message: "Moth has already been initialized",
+        });
+    }
+
+    // Argon2 is deliberately slow; hash off the async runtime while holding
+    // the shared Argon2 permit so concurrent setup calls cannot exhaust memory
+    // or the blocking pool.
     let password = credentials.password.clone();
-    let password_hash = tokio::task::spawn_blocking(move || hash_password(&password))
-        .await
-        .map_err(|error| AppError::Io(std::io::Error::other(error)))??;
+    let password_hash = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        hash_password(&password)
+    })
+    .await
+    .map_err(|error| AppError::Io(std::io::Error::other(error)))??;
     let timestamp = now_unix();
     let mut transaction = state.db.begin().await?;
 
@@ -297,29 +499,67 @@ async fn resolve_session(state: &AppState, token: &str) -> Result<Option<String>
         return Ok(None);
     };
 
+    let now = now_unix();
     let expires_at: i64 = row.try_get("expires_at")?;
-    if expires_at <= now_unix() {
+    if expires_at <= now {
         delete_session(state, token).await?;
         return Ok(None);
     }
 
     let username: String = row.try_get("username")?;
     let last_used_at: i64 = row.try_get("last_used_at")?;
-    // Refresh the marker at most once per throttle window so an authenticated
-    // request does not turn into a write on every call.
-    if now_unix().saturating_sub(last_used_at) >= LAST_USED_REFRESH_SECS {
-        sqlx::query("UPDATE sessions SET last_used_at = ? WHERE token_hash = ?")
-            .bind(now_unix())
-            .bind(token_hash)
-            .execute(&state.db)
-            .await?;
+    // Refresh the marker asynchronously at most once per throttle window so
+    // authenticated read-only requests never stall behind the single writer
+    // during background library scans.
+    if now.saturating_sub(last_used_at) >= LAST_USED_REFRESH_SECS
+        && should_schedule_last_used_refresh(state, &token_hash, now)
+    {
+        let db = state.db.clone();
+        tokio::spawn(async move {
+            if let Err(error) =
+                sqlx::query("UPDATE sessions SET last_used_at = ? WHERE token_hash = ?")
+                    .bind(now)
+                    .bind(token_hash)
+                    .execute(&db)
+                    .await
+            {
+                tracing::debug!(%error, "could not refresh session last_used_at");
+            }
+        });
     }
     Ok(Some(username))
 }
 
+fn should_schedule_last_used_refresh(state: &AppState, token_hash: &str, now: i64) -> bool {
+    let mut cache = state
+        .session_last_used
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if cache
+        .get(token_hash)
+        .is_some_and(|&recorded| now.saturating_sub(recorded) < LAST_USED_REFRESH_SECS)
+    {
+        return false;
+    }
+    if cache.len() >= MAX_SESSION_LAST_USED_CACHE {
+        cache.retain(|_, &mut recorded| now.saturating_sub(recorded) < LAST_USED_REFRESH_SECS);
+        if cache.len() >= MAX_SESSION_LAST_USED_CACHE {
+            cache.clear();
+        }
+    }
+    cache.insert(token_hash.to_owned(), now);
+    true
+}
+
 async fn delete_session(state: &AppState, token: &str) -> Result<(), AppError> {
+    let token_hash = hash_token(token);
+    state
+        .session_last_used
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&token_hash);
     sqlx::query("DELETE FROM sessions WHERE token_hash = ?")
-        .bind(hash_token(token))
+        .bind(token_hash)
         .execute(&state.db)
         .await?;
     Ok(())
@@ -421,22 +661,67 @@ mod tests {
         let mut now = Instant::now();
         for delay in [1, 1, 1, 1, 2, 4, 8, 16, 32, 60, 60] {
             throttle.admit(now).expect("admitted after cooldown");
-            let next = throttle.next_attempt;
+            let next = throttle.fallback.next_attempt;
             assert!(matches!(
                 throttle.admit(now),
                 Err(AppError::LoginThrottled(_))
             ));
-            assert_eq!(throttle.next_attempt, next);
+            assert_eq!(throttle.fallback.next_attempt, next);
             assert_eq!(next, Some(now + Duration::from_secs(delay)));
             now += Duration::from_secs(delay);
         }
         throttle.success();
         throttle.admit(now).expect("success resets backoff");
-        assert_eq!(throttle.next_attempt, Some(now + Duration::from_secs(1)));
-        throttle.attempts = 20;
+        assert_eq!(
+            throttle.fallback.next_attempt,
+            Some(now + Duration::from_secs(1))
+        );
+        throttle.fallback.attempts = 20;
         now += Duration::from_secs(900);
         throttle.admit(now).expect("idle resets backoff");
-        assert_eq!(throttle.attempts, 1);
+        assert_eq!(throttle.fallback.attempts, 1);
+    }
+
+    #[test]
+    fn public_scanner_cannot_lock_out_other_or_local_clients() {
+        let mut throttle = LoginThrottle::default();
+        let mut now = Instant::now();
+        let attacker: IpAddr = "203.0.113.5".parse().unwrap();
+        let legitimate: IpAddr = "198.51.100.10".parse().unwrap();
+        let local: IpAddr = "127.0.0.1".parse().unwrap();
+
+        // Attacker escalates its own IP backoff to 60s.
+        for delay in [1, 1, 1, 1, 2, 4, 8, 16, 32, 60] {
+            throttle.admit_ip(now, Some(attacker)).unwrap();
+            now += Duration::from_secs(delay);
+        }
+        throttle.admit_ip(now, Some(attacker)).unwrap();
+        assert!(matches!(
+            throttle.admit_ip(now, Some(attacker)),
+            Err(AppError::LoginThrottled(_))
+        ));
+
+        // Legitimate user from another public IP is unaffected by the single scanner.
+        throttle
+            .admit_ip(now, Some(legitimate))
+            .expect("different public IP must not be locked out");
+        throttle.success_ip(Some(legitimate));
+
+        // Even if a distributed public botnet hits the global window cap, local/LAN
+        // clients retain their own budget.
+        now += Duration::from_secs(GLOBAL_FAILURE_WINDOW_SECS);
+        for octet in 1..=(GLOBAL_MAX_FAILURES_PER_WINDOW as u8) {
+            let bot: IpAddr = format!("203.0.114.{octet}").parse().unwrap();
+            throttle.admit_ip(now, Some(bot)).unwrap();
+        }
+        let extra_bot: IpAddr = "203.0.114.99".parse().unwrap();
+        assert!(matches!(
+            throttle.admit_ip(now, Some(extra_bot)),
+            Err(AppError::LoginThrottled(_))
+        ));
+        throttle
+            .admit_ip(now, Some(local))
+            .expect("loopback client keeps independent budget");
     }
 
     #[tokio::test]
@@ -451,6 +736,7 @@ mod tests {
             .unwrap();
         let result = login(
             State(cloned),
+            ClientIp(None),
             CookieJar::new(),
             Ok(Json(Credentials {
                 username: "another-user".to_owned(),
@@ -494,6 +780,7 @@ mod tests {
         assert!(verify_user(&state, &credentials).await.unwrap());
         let response = login(
             State(state.clone()),
+            ClientIp(None),
             CookieJar::new(),
             Ok(Json(credentials)),
         )
@@ -502,7 +789,7 @@ mod tests {
         .into_response();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         assert!(response.headers().contains_key(header::SET_COOKIE));
-        assert_eq!(state.login_throttle.lock().await.attempts, 0);
+        assert_eq!(state.login_throttle.lock().await.fallback.attempts, 0);
     }
 
     #[test]
@@ -517,7 +804,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_short_credentials() {
+    fn rejects_short_and_oversized_credentials() {
         assert!(matches!(
             validate_credentials(Credentials {
                 username: String::new(),
@@ -525,19 +812,56 @@ mod tests {
             }),
             Err(AppError::Validation(_))
         ));
+        assert!(matches!(
+            validate_credentials(Credentials {
+                username: "moth".to_owned(),
+                password: "a".repeat(MAX_PASSWORD_CHARS + 1),
+            }),
+            Err(AppError::Validation(_))
+        ));
+        assert!(
+            validate_credentials(Credentials {
+                username: "moth".to_owned(),
+                password: "a".repeat(MAX_PASSWORD_CHARS),
+            })
+            .is_ok()
+        );
     }
 
     #[tokio::test]
-    async fn setup_is_singleton_and_password_is_verifiable() {
+    async fn setup_is_singleton_bounded_and_skips_hashing_after_initialization() {
         let (_temp, state) = test_state().await;
         let credentials = Credentials {
             username: "moth".to_owned(),
             password: "a secure password".to_owned(),
         };
+
+        // Holding the shared Argon2 permit throttles concurrent uninitialized setup calls.
+        let permit = state
+            .login_verifications
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        assert!(matches!(
+            create_user(&state, &credentials).await,
+            Err(AppError::LoginThrottled(1))
+        ));
+        drop(permit);
+
         create_user(&state, &credentials).await.expect("setup");
         assert!(verify_user(&state, &credentials).await.expect("verify"));
 
+        // Once initialized, setup returns Conflict immediately without acquiring the
+        // Argon2 permit or hashing.
+        let permit = state
+            .login_verifications
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
         let second = create_user(&state, &credentials).await;
+        drop(permit);
         assert!(matches!(
             second,
             Err(AppError::Conflict {
@@ -576,8 +900,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn last_used_at_refresh_is_throttled() {
-        let (_temp, state) = test_state().await;
+    async fn last_used_at_refresh_is_throttled_and_non_blocking_under_write_lock() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let config = Config::for_test(temp.path().to_path_buf());
+        let pools = crate::db::connect_pools(&config).await.expect("pools");
+        let state = AppState::with_pools(config, pools);
         let credentials = Credentials {
             username: "moth".to_owned(),
             password: "a secure password".to_owned(),
@@ -587,7 +914,7 @@ mod tests {
 
         // A fresh session was just touched: resolving again must not move it.
         let before: i64 = sqlx::query_scalar("SELECT last_used_at FROM sessions")
-            .fetch_one(&state.db)
+            .fetch_one(&state.read_db)
             .await
             .expect("timestamp");
         assert_eq!(
@@ -598,30 +925,41 @@ mod tests {
             Some("moth")
         );
         let after: i64 = sqlx::query_scalar("SELECT last_used_at FROM sessions")
-            .fetch_one(&state.db)
+            .fetch_one(&state.read_db)
             .await
             .expect("timestamp");
         assert_eq!(before, after);
 
-        // Once the throttle window has passed, the marker is refreshed again.
+        // Once the throttle window has passed, resolving must not block even when
+        // the single write connection is held by an open transaction.
         let stale = now_unix() - LAST_USED_REFRESH_SECS - 1;
         sqlx::query("UPDATE sessions SET last_used_at = ?")
             .bind(stale)
             .execute(&state.db)
             .await
             .expect("backdate");
-        assert_eq!(
-            resolve_session(&state, &token)
+
+        let write_tx = state.db.begin().await.expect("hold writer");
+        let resolved =
+            tokio::time::timeout(Duration::from_millis(500), resolve_session(&state, &token))
                 .await
-                .expect("resolve")
-                .as_deref(),
-            Some("moth")
-        );
-        let refreshed: i64 = sqlx::query_scalar("SELECT last_used_at FROM sessions")
-            .fetch_one(&state.db)
-            .await
-            .expect("timestamp");
-        assert!(refreshed >= stale);
+                .expect("resolve_session must not block on write lock")
+                .expect("resolve");
+        assert_eq!(resolved.as_deref(), Some("moth"));
+        drop(write_tx);
+
+        // Background refresh completes once the writer is released.
+        for _ in 0..20 {
+            let refreshed: i64 = sqlx::query_scalar("SELECT last_used_at FROM sessions")
+                .fetch_one(&state.read_db)
+                .await
+                .expect("timestamp");
+            if refreshed > stale {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("expected background last_used_at refresh to persist");
     }
 
     #[tokio::test]

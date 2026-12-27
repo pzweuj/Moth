@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { BrowserRouter, Navigate, Route, Routes, useNavigate } from "react-router-dom";
-import { api, type SessionState } from "./api";
+import { api, SESSION_EXPIRED_EVENT, type SessionState } from "./api";
 import { LibraryPage } from "./library/LibraryPage";
 import { LibraryPageCache } from "./library/useLibraryData";
 import { ReaderPage } from "./reader/ReaderPage";
@@ -24,6 +24,14 @@ export default function App() {
     try { const status = await api.setupStatus(); setSetup(status.initialized); setSession(status.initialized ? await api.session() : { authenticated: false }); } catch (reason) { setError(reason instanceof Error ? reason.message : "无法连接服务器"); }
   };
   useEffect(() => { void refresh(); }, []);
+  useEffect(() => {
+    const onSessionExpired = () => {
+      libraryCache.clear();
+      setSession({ authenticated: false });
+    };
+    window.addEventListener(SESSION_EXPIRED_EVENT, onSessionExpired);
+    return () => window.removeEventListener(SESSION_EXPIRED_EVENT, onSessionExpired);
+  }, [libraryCache]);
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
     localStorage.setItem("moth:theme", theme);

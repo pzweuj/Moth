@@ -37,8 +37,14 @@ fn mime_for(extension: &str) -> &'static str {
 
 /// Compare entry names naturally: `page_2` sorts before `page_10`.
 fn natural_compare(a: &str, b: &str) -> std::cmp::Ordering {
-    let a_chars: Vec<char> = a.chars().collect();
-    let b_chars: Vec<char> = b.chars().collect();
+    let a_chars: Vec<char> = a
+        .chars()
+        .map(|ch| if ch == '\\' { '/' } else { ch })
+        .collect();
+    let b_chars: Vec<char> = b
+        .chars()
+        .map(|ch| if ch == '\\' { '/' } else { ch })
+        .collect();
     let (mut i, mut j) = (0, 0);
     while i < a_chars.len() && j < b_chars.len() {
         let ca = a_chars[i];
@@ -96,17 +102,19 @@ pub fn parse(path: &Path) -> Result<ComicIndex, ParseError> {
         if entry.is_dir() {
             continue;
         }
-        let name = entry.name().replace('\\', "/");
-        if is_junk_entry(&name) {
+        let raw_name = entry.name().to_owned();
+        if is_junk_entry(&raw_name) {
             continue;
         }
-        let Some(extension) = name.rsplit('.').next() else {
+        let normalized = raw_name.replace('\\', "/");
+        let filename = normalized.rsplit('/').next().unwrap_or(&normalized);
+        let Some((_, extension)) = filename.rsplit_once('.') else {
             continue;
         };
         let extension = extension.to_ascii_lowercase();
         if IMAGE_EXTENSIONS.contains(&extension.as_str()) {
             pages.push(Page {
-                path: name,
+                path: raw_name,
                 mime: mime_for(&extension).to_owned(),
             });
         }
@@ -115,7 +123,7 @@ pub fn parse(path: &Path) -> Result<ComicIndex, ParseError> {
     if pages.is_empty() {
         return Err(ParseError::NoContent);
     }
-    pages.sort_by(|a, b| natural_compare(&a.path, &b.path));
+    pages.sort_by(|a, b| natural_compare(&a.path, &b.path).then_with(|| a.path.cmp(&b.path)));
 
     // The first page doubles as the cover.
     let mut cover_error = None;
@@ -160,6 +168,7 @@ pub fn parse(path: &Path) -> Result<ComicIndex, ParseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn natural_ordering_sorts_page_numbers() {
@@ -183,5 +192,28 @@ mod tests {
         assert!(!is_junk_entry("page_1.jpg"));
         assert!(!is_junk_entry("comic/page_2.png"));
         assert!(!is_junk_entry("comic/.hidden.jpg"));
+    }
+
+    #[test]
+    fn parses_windows_backslash_entries_and_reads_cover() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("windows.cbz");
+        let file = std::fs::File::create(&path).expect("cbz file");
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file(r"vol1\002.png", opts).expect("entry 2");
+        zip.write_all(b"second-page").expect("write 2");
+        zip.start_file(r"vol1\001.png", opts).expect("entry 1");
+        zip.write_all(b"first-page").expect("write 1");
+        zip.start_file(r"__MACOSX\._001.png", opts).expect("junk");
+        zip.write_all(b"junk").expect("write junk");
+        zip.finish().expect("finish");
+
+        let index = parse(&path).expect("parse windows cbz");
+        assert_eq!(index.pages.len(), 2);
+        assert_eq!(index.pages[0].path, r"vol1\001.png");
+        assert_eq!(index.pages[1].path, r"vol1\002.png");
+        assert_eq!(index.cover_error, None);
+        assert_eq!(index.cover.expect("cover").data.as_slice(), b"first-page");
     }
 }

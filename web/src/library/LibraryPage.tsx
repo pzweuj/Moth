@@ -4,7 +4,34 @@ import { api, type BrowseResponse, type HomeDirectoryPreview, type HomeResponse,
 import { useLibraryData, type LibraryPageCache } from "./useLibraryData";
 
 type Theme = "light" | "dark";
+type BookViewMode = "grid" | "list";
 type Props = { cache: LibraryPageCache; onLogout: () => Promise<void>; theme: Theme; onToggleTheme: () => void };
+
+const BOOK_VIEW_STORAGE_KEY = "moth:book-view";
+
+function loadBookViewMode(): BookViewMode {
+  try {
+    return localStorage.getItem(BOOK_VIEW_STORAGE_KEY) === "list" ? "list" : "grid";
+  } catch {
+    return "grid";
+  }
+}
+
+function saveBookViewMode(mode: BookViewMode): void {
+  try {
+    localStorage.setItem(BOOK_VIEW_STORAGE_KEY, mode);
+  } catch {
+    // Ignore storage errors in restricted browsing contexts.
+  }
+}
+
+function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
 
 export function LibraryPage({ cache, onLogout, theme, onToggleTheme }: Props) {
   const [params, setParams] = useSearchParams();
@@ -13,6 +40,7 @@ export function LibraryPage({ cache, onLogout, theme, onToggleTheme }: Props) {
   const searchQuery = (params.get("q") ?? "").trim();
   const includeHidden = params.get("include_hidden") === "1" || params.get("include_hidden") === "true" || params.get("hidden") === "1";
   const { home, browse, loading, error: loadError, refresh: refreshLibrary } = useLibraryData(cache, isBrowse, browsePath);
+  const [bookView, setBookView] = useState<BookViewMode>(loadBookViewMode);
   const [searchResults, setSearchResults] = useState<SearchResponse | null>(null);
   const [searchLoading, setSearchLoading] = useState(false);
   const [searchError, setSearchError] = useState("");
@@ -24,6 +52,14 @@ export function LibraryPage({ cache, onLogout, theme, onToggleTheme }: Props) {
   const [scanStatus, setScanStatus] = useState<ScanStatus | null>(null);
   const [error, setError] = useState("");
   const [scanSubmitting, setScanSubmitting] = useState(false);
+
+  const toggleBookView = useCallback(() => {
+    setBookView((current) => {
+      const next: BookViewMode = current === "list" ? "grid" : "list";
+      saveBookViewMode(next);
+      return next;
+    });
+  }, []);
 
   const refreshScan = useCallback(async (signal?: AbortSignal) => {
     try {
@@ -146,14 +182,14 @@ export function LibraryPage({ cache, onLogout, theme, onToggleTheme }: Props) {
   };
 
   const body = searchQuery
-    ? <SearchView query={searchQuery} results={searchResults} loading={searchLoading} error={searchError} loadingKind={searchMore} onRetry={submitSearch} onLoadMore={(kind) => void loadMoreSearch(kind)} />
+    ? <SearchView query={searchQuery} results={searchResults} loading={searchLoading} error={searchError} loadingKind={searchMore} bookView={bookView} onRetry={submitSearch} onLoadMore={(kind) => void loadMoreSearch(kind)} />
     : isBrowse
-      ? <BrowseView value={browse} loading={loading} />
-      : <HomeView value={home} loading={loading} />;
+      ? <BrowseView value={browse} loading={loading} bookView={bookView} />
+      : <HomeView value={home} loading={loading} bookView={bookView} />;
 
   return <main className="home-shell">
     <header className="library-header">
-      <nav className="home-nav"><Link className="wordmark" to="/">MOTH <span>个人书库</span></Link><div className="home-actions">{!isBrowse && <button className="quiet-button" type="button" onClick={() => void scan()} disabled={scanSubmitting || scanStatus?.scanning}>{scanSubmitting || scanStatus?.scanning ? "扫描中…" : "重新扫描"}</button>}<ThemeToggle theme={theme} onToggleTheme={onToggleTheme} /><button className="quiet-button" type="button" onClick={() => void onLogout()}>退出</button></div></nav>
+      <nav className="home-nav"><Link className="wordmark" to="/">MOTH <span>个人书库</span></Link><div className="home-actions">{!isBrowse && <button className="quiet-button" type="button" onClick={() => void scan()} disabled={scanSubmitting || scanStatus?.scanning}>{scanSubmitting || scanStatus?.scanning ? "扫描中…" : "重新扫描"}</button>}<BookViewToggle viewMode={bookView} onToggle={toggleBookView} /><ThemeToggle theme={theme} onToggleTheme={onToggleTheme} /><button className="quiet-button" type="button" onClick={() => void onLogout()}>退出</button></div></nav>
       <LibrarySearch query={params.get("q") ?? ""} includeHidden={includeHidden} onQueryChange={(value) => updateSearch(value)} onIncludeHiddenChange={(value) => updateSearch(params.get("q") ?? "", value)} onSubmit={submitSearch} />
     </header>
     {!isBrowse && <ScanStatusView status={scanStatus} />}
@@ -163,10 +199,10 @@ export function LibraryPage({ cache, onLogout, theme, onToggleTheme }: Props) {
   </main>;
 }
 
-function HomeView({ value, loading }: { value: HomeResponse | null; loading: boolean }) {
+function HomeView({ value, loading, bookView }: { value: HomeResponse | null; loading: boolean; bookView: BookViewMode }) {
   if (!value) return null;
   return <>
-    <Section title="继续阅读" books={value?.continue_reading ?? []} loading={loading} />
+    <Section title="继续阅读" books={value?.continue_reading ?? []} loading={loading} viewMode={bookView} />
     <section className="library-section directory-section"><div className="section-heading"><h2>目录</h2><Link className="section-link" to="/browse?view=browse&path=">浏览全部</Link></div>{value.directories.length ? <div className="directory-modules">{value.directories.map((directory) => <DirectoryModule directory={directory} key={directory.path} />)}</div> : <p className="shelf-hint">这里还没有目录。</p>}</section>
     {!loading && value?.hidden_directories?.length ? <details className="hidden-directories"><summary>更多书架</summary><div className="hidden-directory-list">{value.hidden_directories.map((directory) => <Link className="hidden-directory-link" key={directory.path} to={`/browse?view=browse&path=${encodeURIComponent(directory.path)}`}>{directory.name}</Link>)}</div></details> : null}
   </>;
@@ -187,25 +223,26 @@ function SeriesCard({ series }: { series: HomeSeriesPreview }) {
   return <Link className="series-card" to={`/browse?view=browse&path=${encodeURIComponent(series.path)}`}><div className="series-cover">{book?.cover_url ? <img src={book.cover_url} alt="" loading="lazy" /> : <span>{book?.source_format.toUpperCase() ?? "系列"}</span>}</div><div className="series-info"><h4>{series.name}</h4><p>{series.publication_count} 本</p></div></Link>;
 }
 
-function BrowseView({ value, loading }: { value: BrowseResponse | null; loading: boolean }) {
+function BrowseView({ value, loading, bookView }: { value: BrowseResponse | null; loading: boolean; bookView: BookViewMode }) {
   if (!value) return null;
   return <>
     <header className="library-head"><p className="eyebrow">目录</p><h1>{value.breadcrumbs.at(-1)?.name ?? "目录"}</h1></header>
     <div className="breadcrumbs">{value.breadcrumbs.map((crumb) => <Link key={crumb.path} to={`/browse?view=browse&path=${encodeURIComponent(crumb.path)}`}>{crumb.name}</Link>)}</div>
     <div className="directory-grid">{value.directories.map((directory) => <Link className="directory-card" key={directory.path} to={`/browse?view=browse&path=${encodeURIComponent(directory.path)}`}><strong>{directory.name}</strong><span>{value.path === "" ? `${directory.child_directory_count} 个系列` : `${directory.publication_count} 本`}</span></Link>)}</div>
-    <BookGrid books={value.publications} loading={loading} showEmpty={false} />
+    <BookGrid books={value.publications} loading={loading} viewMode={bookView} showEmpty={false} />
   </>;
 }
 
-function Section({ title, books, loading }: { title: string; books: PublicationSummary[]; loading: boolean }) {
+function Section({ title, books, loading, viewMode }: { title: string; books: PublicationSummary[]; loading: boolean; viewMode: BookViewMode }) {
   if (!loading && books.length === 0) return null;
-  return <section className="library-section"><div className="section-heading"><h2>{title}</h2></div><BookGrid books={books} loading={loading} /></section>;
+  return <section className="library-section"><div className="section-heading"><h2>{title}</h2></div><BookGrid books={books} loading={loading} viewMode={viewMode} /></section>;
 }
 
-function BookGrid({ books, loading, showEmpty = true }: { books: PublicationSummary[]; loading: boolean; showEmpty?: boolean }) {
+function BookGrid({ books, loading, viewMode, showEmpty = true }: { books: PublicationSummary[]; loading: boolean; viewMode: BookViewMode; showEmpty?: boolean }) {
   if (loading) return null;
   if (books.length === 0) return showEmpty ? <p className="shelf-hint">这里还没有书。</p> : null;
-  return <div className="book-grid">{books.map((book) => <Link className={`book-card${book.parse_status === "ok" ? "" : " book-card--unreadable"}`} to={`/reader/${book.id}`} key={book.id}><div className="book-cover">{book.cover_url ? <img src={book.cover_url} alt="" loading="lazy" /> : <span>{book.source_format.toUpperCase()}</span>}</div><div className="book-info"><h3>{book.title}</h3><p>{book.author || "未知作者"}</p><small>{book.parse_status === "ok" ? `${Math.round(book.progress * 100)}% · ${book.directory_path || "书库"}` : "无法解析 · 打开后可重试"}</small></div></Link>)}</div>;
+  const isList = viewMode === "list";
+  return <div className={isList ? "book-list" : "book-grid"} data-book-view={viewMode}>{books.map((book) => <Link className={`book-card${isList ? " book-card--list" : ""}${book.parse_status === "ok" ? "" : " book-card--unreadable"}`} to={`/reader/${book.id}`} key={book.id}><div className="book-cover">{book.cover_url ? <img src={book.cover_url} alt="" loading="lazy" /> : <span>{book.source_format.toUpperCase()}</span>}</div><div className="book-info"><h3>{book.title}</h3><p>{book.author || "未知作者"}</p><small>{book.parse_status === "ok" ? `${Math.round(book.progress * 100)}% · ${book.directory_path || "书库"}` : "无法解析 · 打开后可重试"}</small></div>{isList && <div className="book-list-meta"><span className="book-format-badge">{book.source_format.toUpperCase()}</span>{book.file_size > 0 && <small>{formatFileSize(book.file_size)}</small>}</div>}</Link>)}</div>;
 }
 
 function LibrarySearch({ query, includeHidden, onQueryChange, onIncludeHiddenChange, onSubmit }: { query: string; includeHidden: boolean; onQueryChange: (value: string) => void; onIncludeHiddenChange: (value: boolean) => void; onSubmit: () => void }) {
@@ -222,7 +259,7 @@ function LibrarySearch({ query, includeHidden, onQueryChange, onIncludeHiddenCha
   </form>;
 }
 
-function SearchView({ query, results, loading, error, loadingKind, onRetry, onLoadMore }: { query: string; results: SearchResponse | null; loading: boolean; error: string; loadingKind: "shelves" | "series" | "books" | ""; onRetry: () => void; onLoadMore: (kind: "shelves" | "series" | "books") => void }) {
+function SearchView({ query, results, loading, error, loadingKind, bookView, onRetry, onLoadMore }: { query: string; results: SearchResponse | null; loading: boolean; error: string; loadingKind: "shelves" | "series" | "books" | ""; bookView: BookViewMode; onRetry: () => void; onLoadMore: (kind: "shelves" | "series" | "books") => void }) {
   const hasResults = !!results && (results.shelves.items.length > 0 || results.series.items.length > 0 || results.books.items.length > 0);
   return <section className="search-results">
     <header className="library-head"><p className="eyebrow">搜索</p><h1>“{query}”</h1></header>
@@ -232,7 +269,7 @@ function SearchView({ query, results, loading, error, loadingKind, onRetry, onLo
     {!loading && !error && results && <>
       <SearchDirectoryGroup title="书架" kind="shelves" group={results.shelves} loadingKind={loadingKind} onLoadMore={onLoadMore} />
       <SearchDirectoryGroup title="系列" kind="series" group={results.series} loadingKind={loadingKind} onLoadMore={onLoadMore} />
-      <SearchBookGroup group={results.books} loadingKind={loadingKind} onLoadMore={onLoadMore} />
+      <SearchBookGroup group={results.books} loadingKind={loadingKind} viewMode={bookView} onLoadMore={onLoadMore} />
     </>}
   </section>;
 }
@@ -242,9 +279,13 @@ function SearchDirectoryGroup({ title, kind, group, loadingKind, onLoadMore }: {
   return <section className="search-group"><div className="section-heading"><h2>{title}</h2><span className="search-count">{group.total}</span></div><div className="search-directory-list">{group.items.map((item) => <Link className="search-directory-item" to={`/browse?view=browse&path=${encodeURIComponent(item.path)}`} key={item.path}><strong>{item.name}</strong><small>{item.path || "书库"} · {kind === "shelves" ? `${item.child_directory_count} 个系列` : `${item.publication_count} 本`}</small></Link>)}</div>{group.has_more && <button className="quiet-button search-more" type="button" disabled={loadingKind !== ""} onClick={() => onLoadMore(kind)}>{loadingKind === kind ? "加载中…" : "加载更多"}</button>}</section>;
 }
 
-function SearchBookGroup({ group, loadingKind, onLoadMore }: { group: { items: PublicationSummary[]; total: number; has_more: boolean }; loadingKind: "shelves" | "series" | "books" | ""; onLoadMore: (kind: "shelves" | "series" | "books") => void }) {
+function SearchBookGroup({ group, loadingKind, viewMode, onLoadMore }: { group: { items: PublicationSummary[]; total: number; has_more: boolean }; loadingKind: "shelves" | "series" | "books" | ""; viewMode: BookViewMode; onLoadMore: (kind: "shelves" | "series" | "books") => void }) {
   if (group.items.length === 0) return null;
-  return <section className="search-group"><div className="section-heading"><h2>书籍</h2><span className="search-count">{group.total}</span></div><BookGrid books={group.items} loading={false} showEmpty={false} />{group.has_more && <button className="quiet-button search-more" type="button" disabled={loadingKind !== ""} onClick={() => onLoadMore("books")}>{loadingKind === "books" ? "加载中…" : "加载更多"}</button>}</section>;
+  return <section className="search-group"><div className="section-heading"><h2>书籍</h2><span className="search-count">{group.total}</span></div><BookGrid books={group.items} loading={false} viewMode={viewMode} showEmpty={false} />{group.has_more && <button className="quiet-button search-more" type="button" disabled={loadingKind !== ""} onClick={() => onLoadMore("books")}>{loadingKind === "books" ? "加载中…" : "加载更多"}</button>}</section>;
+}
+
+function BookViewToggle({ viewMode, onToggle }: { viewMode: BookViewMode; onToggle: () => void }) {
+  return <button className="quiet-button" type="button" onClick={onToggle} aria-label="切换书籍视图" aria-pressed={viewMode === "list"}>{viewMode === "list" ? "网格" : "列表"}</button>;
 }
 
 function ThemeToggle({ theme, onToggleTheme }: { theme: Theme; onToggleTheme: () => void }) {

@@ -545,9 +545,13 @@ fn natural_filename_compare(left: &str, right: &str) -> std::cmp::Ordering {
     (left_chars.len() - i).cmp(&(right_chars.len() - j))
 }
 
-async fn fetch_publication(db: &SqlitePool, id: i64) -> Result<PublicationSummary, AppError> {
+async fn publication_row_with_summary(
+    db: &SqlitePool,
+    root: &Path,
+    id: i64,
+) -> Result<(PublicationRow, PublicationSummary), AppError> {
     let row = sqlx::query(
-        "SELECT p.id,p.title,p.author,p.format,p.sha256,p.file_size,p.filename,p.parse_status,p.has_cover,d.relative_path,COALESCE(r.progress,0.0) AS progress
+        "SELECT p.id,p.relative_path AS pub_relative_path,p.title,p.author,p.format,p.sha256,p.file_size,p.mtime_ns,p.filename,p.parse_status,p.has_cover,d.relative_path,COALESCE(r.progress,0.0) AS progress
          FROM publications p
          JOIN directories d ON d.id=p.directory_id
          LEFT JOIN reading_progress r ON r.publication_id=p.id
@@ -557,7 +561,18 @@ async fn fetch_publication(db: &SqlitePool, id: i64) -> Result<PublicationSummar
     .fetch_optional(db)
     .await?
     .ok_or(AppError::NotFound)?;
-    Ok(summary_from_row(&row)?)
+    let publication = PublicationRow {
+        id: row.try_get("id")?,
+        relative_path: row.try_get("pub_relative_path")?,
+        format: row.try_get("format")?,
+        sha256: row.try_get("sha256")?,
+        file_size: row.try_get("file_size")?,
+        mtime_ns: row.try_get("mtime_ns")?,
+        has_cover: row.try_get("has_cover")?,
+        root: root.to_owned(),
+    };
+    let summary = summary_from_row(&row)?;
+    Ok((publication, summary))
 }
 
 /// TXT has no metadata title. Show the filename without `.txt`; the format
@@ -639,59 +654,53 @@ pub async fn get_book(
     AxumPath(id): AxumPath<i64>,
     Query(query): Query<BookQuery>,
 ) -> Result<Json<BookDetail>, AppError> {
-    let row = publication_row(&state.read_db, &state.config.books_dir, id).await?;
-    ensure_source_current(&row).await?;
-    let encoding = query
-        .encoding
-        .as_deref()
-        .unwrap_or("auto")
-        .to_ascii_lowercase();
-    if row.format == "txt" {
+    let (row, mut summary) =
+        publication_row_with_summary(&state.read_db, &state.config.books_dir, id).await?;
+    let source = ensure_source_current(&row).await?;
+    let chapters = if row.format == "txt" {
+        let encoding = query
+            .encoding
+            .as_deref()
+            .unwrap_or("auto")
+            .to_ascii_lowercase();
         ensure_txt_encoding(&state, &row, &encoding).await?;
-    }
-    let summary = fetch_publication(&state.read_db, id).await?;
-    let mut summary = summary;
-    if row.format == "txt" {
         summary.content_version = current_content_version(&row, Some(&encoding));
-    }
-    let chapters = sqlx::query(
-        "SELECT idx,title,character_count FROM text_chapters WHERE publication_id=? AND encoding=? ORDER BY idx",
-    )
-    .bind(id)
-    .bind(if row.format == "txt" {
-        encoding.as_str()
-    } else {
-        "auto"
-    })
-    .fetch_all(&state.read_db)
-    .await?
-    .into_iter()
-    .map(|row| {
-        Ok(ChapterInfo {
-            idx: row.try_get("idx")?,
-            title: row.try_get("title")?,
-            character_count: row.try_get("character_count")?,
-        })
-    })
-    .collect::<Result<Vec<_>, sqlx::Error>>()?;
-    let mut pages =
-        sqlx::query("SELECT idx,path,mime FROM cbz_pages WHERE publication_id=? ORDER BY idx")
-            .bind(id)
-            .fetch_all(&state.read_db)
-            .await?
-            .into_iter()
-            .map(|row| {
-                Ok(PageInfo {
-                    idx: row.try_get("idx")?,
-                    path: row.try_get("path")?,
-                    mime: row.try_get("mime")?,
-                    width: None,
-                    height: None,
-                })
+        sqlx::query(
+            "SELECT idx,title,character_count FROM text_chapters WHERE publication_id=? AND encoding=? ORDER BY idx",
+        )
+        .bind(id)
+        .bind(&encoding)
+        .fetch_all(&state.read_db)
+        .await?
+        .into_iter()
+        .map(|row| {
+            Ok(ChapterInfo {
+                idx: row.try_get("idx")?,
+                title: row.try_get("title")?,
+                character_count: row.try_get("character_count")?,
             })
-            .collect::<Result<Vec<_>, sqlx::Error>>()?;
-    if row.format == "cbz" {
-        let source = ensure_source_current(&row).await?;
+        })
+        .collect::<Result<Vec<_>, sqlx::Error>>()?
+    } else {
+        Vec::new()
+    };
+    let pages = if row.format == "cbz" {
+        let mut pages =
+            sqlx::query("SELECT idx,path,mime FROM cbz_pages WHERE publication_id=? ORDER BY idx")
+                .bind(id)
+                .fetch_all(&state.read_db)
+                .await?
+                .into_iter()
+                .map(|row| {
+                    Ok(PageInfo {
+                        idx: row.try_get("idx")?,
+                        path: row.try_get("path")?,
+                        mime: row.try_get("mime")?,
+                        width: None,
+                        height: None,
+                    })
+                })
+                .collect::<Result<Vec<_>, sqlx::Error>>()?;
         let version = current_content_version(&row, None);
         let dimensions = page_dimensions(&state, &version, source, &pages).await?;
         for (page, dimensions) in pages.iter_mut().zip(dimensions) {
@@ -700,7 +709,10 @@ pub async fn get_book(
                 page.height = Some(height);
             }
         }
-    }
+        pages
+    } else {
+        Vec::new()
+    };
     Ok(Json(BookDetail {
         summary,
         chapters,
@@ -842,7 +854,7 @@ async fn page_dimensions(
         let mut archive = cbz_archives.open(&source)?;
         let mut dimensions = Vec::with_capacity(entries.len());
         for entry in entries {
-            let value = archive.by_name(&entry).ok().and_then(|item| {
+            let value = open_cbz_entry(&mut archive, &entry).ok().and_then(|item| {
                 let mut bytes =
                     Vec::with_capacity(item.size().min(DIMENSION_HEADER_MAX_BYTES) as usize);
                 item.take(DIMENSION_HEADER_MAX_BYTES)
@@ -868,6 +880,22 @@ async fn page_dimensions(
     .await
     .map_err(|error| AppError::Io(std::io::Error::other(error)))?
     .map_err(AppError::Io)
+}
+
+fn open_cbz_entry<'a>(
+    archive: &'a mut ZipArchive<std::fs::File>,
+    entry: &str,
+) -> Result<zip::read::ZipFile<'a, std::fs::File>, zip::result::ZipError> {
+    let index = archive.index_for_name(entry).or_else(|| {
+        entry
+            .contains('/')
+            .then(|| archive.index_for_name(&entry.replace('/', "\\")))
+            .flatten()
+    });
+    match index {
+        Some(idx) => archive.by_index(idx),
+        None => Err(zip::result::ZipError::FileNotFound),
+    }
 }
 
 pub async fn get_file(
@@ -1044,7 +1072,7 @@ async fn cbz_page_stream(
                 return Ok(());
             }
             let mut archive = cbz_archives.open(&source)?;
-            let mut item = archive.by_name(&entry).map_err(std::io::Error::other)?;
+            let mut item = open_cbz_entry(&mut archive, &entry).map_err(std::io::Error::other)?;
             if ready
                 .take()
                 .expect("metadata sender")
@@ -1157,9 +1185,12 @@ async fn ensure_page_thumbnail(
         if target.is_file() {
             return Ok(());
         }
-        let encoded = (|| {
+        let encoded = match (|| {
             let mut zip = cbz_archives.open(&source)?;
-            let item = zip.by_name(&entry).map_err(std::io::Error::other)?;
+            let item = open_cbz_entry(&mut zip, &entry).map_err(|error| match error {
+                zip::result::ZipError::Io(io_error) => AppError::Io(io_error),
+                other => AppError::Archive(other.to_string()),
+            })?;
             if item.size() > IMAGE_MAX_BYTES as u64 {
                 return Err(AppError::Validation(
                     "CBZ page exceeds the 16 MiB thumbnail limit".to_owned(),
@@ -1169,11 +1200,17 @@ async fn ensure_page_thumbnail(
             item.take(IMAGE_MAX_BYTES as u64 + 1)
                 .read_to_end(&mut raw)?;
             encode_page_thumbnail(&raw)
-        })()
-        .or_else(|error| {
-            tracing::debug!(%error, "using placeholder for unavailable CBZ thumbnail");
-            placeholder_thumbnail()
-        })?;
+        })() {
+            Ok(encoded) => encoded,
+            // Only cache a placeholder for deterministic invalid/oversized image
+            // content. Transient I/O or archive read errors must fail without
+            // poisoning the disk cache or sending immutable cache headers.
+            Err(AppError::Validation(error)) => {
+                tracing::debug!(%error, "using placeholder for invalid or oversized CBZ thumbnail");
+                placeholder_thumbnail()?
+            }
+            Err(error) => return Err(error),
+        };
         crate::state::write_cache(&target, &encoded)?;
         Ok::<_, AppError>(())
     })
@@ -1837,9 +1874,10 @@ fn convert_mobi(source: &Path, directory: &Path) -> Result<(), AppError> {
         raw_title
     };
     let author = book.author().unwrap_or_default();
-    let mut image_items = Vec::new();
+    let records = book.image_records();
+    let mut image_items: Vec<(String, &'static str, &[u8])> = Vec::new();
     let mut image_paths = HashMap::new();
-    for (ordinal, record) in book.image_records().into_iter().enumerate() {
+    for (ordinal, record) in records.into_iter().enumerate() {
         let Some((extension, mime)) = mobi_image_type(record.content) else {
             continue;
         };
@@ -1853,7 +1891,7 @@ fn convert_mobi(source: &Path, directory: &Path) -> Result<(), AppError> {
         image_paths
             .entry(u32::try_from(ordinal + 1).unwrap_or(u32::MAX))
             .or_insert_with(|| path.clone());
-        image_items.push((path, mime, record.content.to_vec()));
+        image_items.push((path, mime, record.content));
     }
 
     let mut chapters = mobi_chapters(&text, &image_paths);
@@ -1861,25 +1899,48 @@ fn convert_mobi(source: &Path, directory: &Path) -> Result<(), AppError> {
         return Err(mobi_conversion_error("没有可读取的正文"));
     }
     rewrite_mobi_links(&mut chapters);
-    let bytes = build_mobi_epub(&title, &author, &chapters, &image_items)?;
-    let image_paths = image_items
-        .iter()
-        .map(|(path, _, _)| path.as_str())
-        .collect::<Vec<_>>();
-    validate_generated_epub(&bytes, chapters.len(), &image_paths)?;
 
     let target = directory.join("book.epub");
     std::fs::create_dir_all(directory)?;
-    let temp = directory.join("book.epub.tmp");
-    std::fs::write(&temp, bytes)?;
-    match std::fs::rename(&temp, &target) {
-        Ok(()) => Ok(()),
-        Err(_error) if target.exists() => {
-            let _ = std::fs::remove_file(&temp);
-            Ok(())
+    let temp = directory.join(format!("book.{:016x}.epub.tmp", rand::random::<u64>()));
+    let result = (|| -> Result<(), AppError> {
+        {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)?;
+            let mut writer = write_mobi_epub(
+                std::io::BufWriter::new(file),
+                &title,
+                &author,
+                &chapters,
+                &image_items,
+            )?;
+            writer.flush()?;
         }
-        Err(error) => Err(AppError::Io(error)),
+        let image_path_refs = image_items
+            .iter()
+            .map(|(path, _, _)| path.as_str())
+            .collect::<Vec<_>>();
+        let file = std::fs::File::open(&temp)?;
+        validate_generated_epub_reader(
+            std::io::BufReader::new(file),
+            chapters.len(),
+            &image_path_refs,
+        )?;
+        match std::fs::rename(&temp, &target) {
+            Ok(()) => Ok(()),
+            Err(_error) if target.exists() => {
+                let _ = std::fs::remove_file(&temp);
+                Ok(())
+            }
+            Err(error) => Err(AppError::Io(error)),
+        }
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
     }
+    result
 }
 
 const MOBI_CHAPTER_CHAR_LIMIT: usize = 80_000;
@@ -1891,13 +1952,17 @@ struct MobiChapter {
 }
 
 fn mobi_chapters(text: &str, image_paths: &HashMap<u32, String>) -> Vec<MobiChapter> {
-    let body = normalize_mobi_markup(&extract_mobi_body(text));
-    let html_like = Regex::new(
-        r"(?is)<(?:p|div|h[1-6]|br|img|a|ul|ol|li|table|blockquote|pre|section|article)\b",
-    )
-    .expect("MOBI HTML detector");
+    let extracted = extract_mobi_body(text);
+    let rewritten = rewrite_mobi_images(&extracted, image_paths);
+    let body = normalize_mobi_markup(&rewritten);
+    static HTML_LIKE: OnceLock<Regex> = OnceLock::new();
+    let html_like = HTML_LIKE.get_or_init(|| {
+        Regex::new(
+            r"(?is)<(?:p|div|h[1-6]|br|img|a|ul|ol|li|table|blockquote|pre|section|article)\b",
+        )
+        .expect("MOBI HTML detector")
+    });
     if html_like.is_match(&body) {
-        let body = rewrite_mobi_images(&body, image_paths);
         let mut chapters = Vec::new();
         for piece in body.split("<!--MOTH-PAGEBREAK-->") {
             let piece = repair_mobi_fragment(piece);
@@ -1922,7 +1987,10 @@ fn mobi_chapters(text: &str, image_paths: &HashMap<u32, String>) -> Vec<MobiChap
 }
 
 fn extract_mobi_body(text: &str) -> String {
-    let body_re = Regex::new(r"(?is)<body\b[^>]*>(.*?)</body\s*>").expect("MOBI body extractor");
+    static BODY_RE: OnceLock<Regex> = OnceLock::new();
+    let body_re = BODY_RE.get_or_init(|| {
+        Regex::new(r"(?is)<body\b[^>]*>(.*?)</body\s*>").expect("MOBI body extractor")
+    });
     if let Some(captures) = body_re.captures(text) {
         return captures
             .get(1)
@@ -1930,35 +1998,41 @@ fn extract_mobi_body(text: &str) -> String {
             .unwrap_or_default();
     }
 
+    static WRAPPER_RES: OnceLock<[Regex; 5]> = OnceLock::new();
+    let wrappers = WRAPPER_RES.get_or_init(|| {
+        [
+            Regex::new(r"(?is)<head\b[^>]*>.*?</head\s*>").expect("MOBI head pattern"),
+            Regex::new(r"(?is)<!doctype[^>]*>").expect("MOBI doctype pattern"),
+            Regex::new(r"(?is)<\?xml[^>]*\?>").expect("MOBI xml pi pattern"),
+            Regex::new(r"(?is)</?html\b[^>]*>").expect("MOBI html pattern"),
+            Regex::new(r"(?is)</?body\b[^>]*>").expect("MOBI body tag pattern"),
+        ]
+    });
     let mut body = text.to_owned();
-    for pattern in [
-        r"(?is)<head\b[^>]*>.*?</head\s*>",
-        r"(?is)<!doctype[^>]*>",
-        r"(?is)<\?xml[^>]*\?>",
-        r"(?is)</?html\b[^>]*>",
-        r"(?is)</?body\b[^>]*>",
-    ] {
-        body = Regex::new(pattern)
-            .expect("MOBI wrapper pattern")
-            .replace_all(&body, "")
-            .into_owned();
+    for wrapper in wrappers {
+        body = wrapper.replace_all(&body, "").into_owned();
     }
     body
 }
 
 fn normalize_mobi_markup(value: &str) -> String {
+    static PAGEBREAK_RE: OnceLock<Regex> = OnceLock::new();
+    static MBP_NS_RE: OnceLock<Regex> = OnceLock::new();
     let mut body = value
         .chars()
         .filter(|character| {
             matches!(character, '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}')
         })
         .collect::<String>();
-    body = Regex::new(r"(?is)<\s*mbp:pagebreak\b[^>]*>|<\s*pagebreak\b[^>]*>")
-        .expect("MOBI page break pattern")
+    body = PAGEBREAK_RE
+        .get_or_init(|| {
+            Regex::new(r"(?is)<\s*mbp:pagebreak\b[^>]*>|<\s*pagebreak\b[^>]*>")
+                .expect("MOBI page break pattern")
+        })
         .replace_all(&body, "<!--MOTH-PAGEBREAK-->")
         .into_owned();
-    body = Regex::new(r"(?is)</?\s*mbp:[^>]*>")
-        .expect("MOBI namespace pattern")
+    body = MBP_NS_RE
+        .get_or_init(|| Regex::new(r"(?is)</?\s*mbp:[^>]*>").expect("MOBI namespace pattern"))
         .replace_all(&body, "")
         .into_owned();
     body = moth_format::html::sanitize_html(&body);
@@ -1992,7 +2066,9 @@ fn escape_stray_markup(value: &str) -> String {
 }
 
 fn normalize_named_entities(value: &str) -> String {
-    let entity = Regex::new(r"&([A-Za-z][A-Za-z0-9]+);").expect("HTML entity pattern");
+    static ENTITY_RE: OnceLock<Regex> = OnceLock::new();
+    let entity = ENTITY_RE
+        .get_or_init(|| Regex::new(r"&([A-Za-z][A-Za-z0-9]+);").expect("HTML entity pattern"));
     let normalized = entity
         .replace_all(value, |captures: &regex::Captures<'_>| {
             let name = captures
@@ -2076,10 +2152,14 @@ fn xml_entity_length(value: &str) -> Option<usize> {
 }
 
 fn normalize_void_elements(value: &str) -> String {
-    let void = Regex::new(
-        r"(?is)<(area|base|br|embed|hr|img|input|link|meta|param|source|track|wbr)\b([^>]*?)(?:\s*/)?\s*>",
-    )
-    .expect("MOBI XHTML void pattern");
+    static VOID_OPEN_RE: OnceLock<Regex> = OnceLock::new();
+    static VOID_CLOSE_RE: OnceLock<Regex> = OnceLock::new();
+    let void = VOID_OPEN_RE.get_or_init(|| {
+        Regex::new(
+            r"(?is)<(area|base|br|embed|hr|img|input|link|meta|param|source|track|wbr)\b([^>]*?)(?:\s*/)?\s*>",
+        )
+        .expect("MOBI XHTML void pattern")
+    });
     let normalized = void
         .replace_all(value, |captures: &regex::Captures<'_>| {
             format!(
@@ -2092,17 +2172,27 @@ fn normalize_void_elements(value: &str) -> String {
             )
         })
         .into_owned();
-    Regex::new(r"(?is)</(?:area|base|br|embed|hr|img|input|link|meta|param|source|track|wbr)\s*>")
-        .expect("MOBI XHTML closing pattern")
+    VOID_CLOSE_RE
+        .get_or_init(|| {
+            Regex::new(
+                r"(?is)</(?:area|base|br|embed|hr|img|input|link|meta|param|source|track|wbr)\s*>",
+            )
+            .expect("MOBI XHTML closing pattern")
+        })
         .replace_all(&normalized, "")
         .into_owned()
 }
 
 fn repair_mobi_fragment(value: &str) -> String {
-    let token =
-        Regex::new(r"(?is)<!--.*?-->|<\s*/?\s*[A-Za-z][^>]*>").expect("MOBI tag token pattern");
-    let tag = Regex::new(r"(?is)^<\s*(/?)\s*([A-Za-z][A-Za-z0-9:._-]*)\b([^>]*)>$")
-        .expect("MOBI tag parser pattern");
+    static TOKEN_RE: OnceLock<Regex> = OnceLock::new();
+    static TAG_RE: OnceLock<Regex> = OnceLock::new();
+    let token = TOKEN_RE.get_or_init(|| {
+        Regex::new(r"(?is)<!--.*?-->|<\s*/?\s*[A-Za-z][^>]*>").expect("MOBI tag token pattern")
+    });
+    let tag = TAG_RE.get_or_init(|| {
+        Regex::new(r"(?is)^<\s*(/?)\s*([A-Za-z][A-Za-z0-9:._-]*)\b([^>]*)>$")
+            .expect("MOBI tag parser pattern")
+    });
     let mut output = String::with_capacity(value.len() + 32);
     let mut stack: Vec<String> = Vec::new();
     let mut cursor = 0;
@@ -2189,10 +2279,13 @@ fn escape_unterminated_markup(value: &str) -> String {
 }
 
 fn normalize_mobi_attributes(value: &str) -> String {
-    let attribute = Regex::new(
-        r#"(?is)([A-Za-z_][A-Za-z0-9_.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>]+))"#,
-    )
-    .expect("MOBI attribute pattern");
+    static ATTR_RE: OnceLock<Regex> = OnceLock::new();
+    let attribute = ATTR_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?is)([A-Za-z_][A-Za-z0-9_.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>]+))"#,
+        )
+        .expect("MOBI attribute pattern")
+    });
     let mut seen = std::collections::HashSet::new();
     let mut output = String::new();
     for captures in attribute.captures_iter(value) {
@@ -2212,10 +2305,19 @@ fn normalize_mobi_attributes(value: &str) -> String {
         {
             continue;
         }
+        let is_url_attr = matches!(
+            name.as_str(),
+            "src" | "href" | "action" | "formaction" | "poster" | "data" | "srcset"
+        );
+        let safe_value = if is_url_attr && !moth_format::html::is_safe_url_attribute(&name, value) {
+            "#"
+        } else {
+            value
+        };
         output.push(' ');
         output.push_str(&name);
         output.push_str("=\"");
-        output.push_str(&escape_mobi_attribute(value));
+        output.push_str(&escape_mobi_attribute(safe_value));
         output.push('"');
     }
     output
@@ -2225,21 +2327,32 @@ fn escape_mobi_attribute(value: &str) -> String {
     let value = normalize_named_entities(value);
     let mut output = String::with_capacity(value.len());
     let mut rest = value.as_str();
-    while let Some(index) = rest.find('&') {
+    while let Some(index) = rest.find(['&', '"', '<', '>']) {
         output.push_str(&rest[..index]);
         let tail = &rest[index..];
-        if tail.starts_with("&amp;")
-            || tail.starts_with("&lt;")
-            || tail.starts_with("&gt;")
-            || tail.starts_with("&quot;")
-            || tail.starts_with("&apos;")
-            || tail.starts_with("&#")
-        {
-            output.push('&');
-            rest = &tail[1..];
-        } else {
-            output.push_str("&amp;");
-            rest = &tail[1..];
+        match tail.as_bytes()[0] {
+            b'"' => {
+                output.push_str("&quot;");
+                rest = &tail[1..];
+            }
+            b'<' => {
+                output.push_str("&lt;");
+                rest = &tail[1..];
+            }
+            b'>' => {
+                output.push_str("&gt;");
+                rest = &tail[1..];
+            }
+            b'&' => {
+                if let Some(length) = xml_entity_length(tail) {
+                    output.push_str(&tail[..length]);
+                    rest = &tail[length..];
+                } else {
+                    output.push_str("&amp;");
+                    rest = &tail[1..];
+                }
+            }
+            _ => unreachable!(),
         }
     }
     output.push_str(rest);
@@ -2305,12 +2418,22 @@ fn is_mobi_tag(name: &str) -> bool {
 }
 
 fn rewrite_mobi_images(value: &str, image_paths: &HashMap<u32, String>) -> String {
-    let image = Regex::new(r"(?is)<img\b([^>]*?)>").expect("MOBI image pattern");
-    let recindex =
-        Regex::new(r#"(?i)\brecindex\s*=\s*["']?(\d+)["']?"#).expect("MOBI recindex pattern");
-    let embed = Regex::new(r"(?i)kindle:(?:embed|image):(\d+)").expect("MOBI embed pattern");
-    let src = Regex::new(r#"(?i)\s+src\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#)
-        .expect("MOBI image src pattern");
+    static IMG_RE: OnceLock<Regex> = OnceLock::new();
+    static RECINDEX_RE: OnceLock<Regex> = OnceLock::new();
+    static EMBED_RE: OnceLock<Regex> = OnceLock::new();
+    static SRC_RE: OnceLock<Regex> = OnceLock::new();
+    let image =
+        IMG_RE.get_or_init(|| Regex::new(r"(?is)<img\b([^>]*?)>").expect("MOBI image pattern"));
+    let recindex = RECINDEX_RE.get_or_init(|| {
+        Regex::new(r#"(?i)\brecindex\s*=\s*["']?(\d+)["']?"#).expect("MOBI recindex pattern")
+    });
+    let embed = EMBED_RE.get_or_init(|| {
+        Regex::new(r"(?i)kindle:(?:embed|image):(\d+)").expect("MOBI embed pattern")
+    });
+    let src = SRC_RE.get_or_init(|| {
+        Regex::new(r#"(?i)\s+src\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#)
+            .expect("MOBI image src pattern")
+    });
     image
         .replace_all(value, |captures: &regex::Captures<'_>| {
             let attrs = captures
@@ -2464,16 +2587,19 @@ fn byte_index_after_chars(value: &str, count: usize) -> usize {
 }
 
 fn mobi_fragment_has_content(value: &str) -> bool {
+    static IMG_TAG_RE: OnceLock<Regex> = OnceLock::new();
     let text = mobi_markup_text(value);
     !text.trim().is_empty()
-        || Regex::new(r"(?is)<img\b")
-            .expect("MOBI image content pattern")
+        || IMG_TAG_RE
+            .get_or_init(|| Regex::new(r"(?is)<img\b").expect("MOBI image content pattern"))
             .is_match(value)
 }
 
 fn mobi_heading_title(value: &str) -> Option<String> {
-    let heading =
-        Regex::new(r"(?is)<h[1-6]\b[^>]*>(.*?)</h[1-6]\s*>").expect("MOBI heading pattern");
+    static HEADING_RE: OnceLock<Regex> = OnceLock::new();
+    let heading = HEADING_RE.get_or_init(|| {
+        Regex::new(r"(?is)<h[1-6]\b[^>]*>(.*?)</h[1-6]\s*>").expect("MOBI heading pattern")
+    });
     heading
         .captures(value)
         .and_then(|captures| captures.get(1))
@@ -2482,14 +2608,14 @@ fn mobi_heading_title(value: &str) -> Option<String> {
 }
 
 fn mobi_markup_text(value: &str) -> String {
-    let value = Regex::new(r"(?is)<br\s*/?>")
-        .expect("MOBI line break pattern")
-        .replace_all(value, "\n")
-        .into_owned();
-    let value = Regex::new(r"(?is)<[^>]+>")
-        .expect("MOBI tag pattern")
-        .replace_all(&value, "")
-        .into_owned();
+    static BR_RE: OnceLock<Regex> = OnceLock::new();
+    static TAG_RE: OnceLock<Regex> = OnceLock::new();
+    let value = BR_RE
+        .get_or_init(|| Regex::new(r"(?is)<br\s*/?>").expect("MOBI line break pattern"))
+        .replace_all(value, "\n");
+    let value = TAG_RE
+        .get_or_init(|| Regex::new(r"(?is)<[^>]+>").expect("MOBI tag pattern"))
+        .replace_all(&value, "");
     value
         .replace("&#160;", " ")
         .replace("&#xa0;", " ")
@@ -2620,9 +2746,14 @@ fn render_plain_mobi_fragment(title: Option<&str>, body: &str) -> String {
 }
 
 fn rewrite_mobi_links(chapters: &mut [MobiChapter]) {
-    let anchor =
-        Regex::new(r#"(?i)\b(?:id|name)\s*=\s*["']([^"']+)["']"#).expect("MOBI anchor pattern");
-    let href = Regex::new(r#"(?i)(href\s*=\s*)(["'])([^"']*)(["'])"#).expect("MOBI href pattern");
+    static ANCHOR_RE: OnceLock<Regex> = OnceLock::new();
+    static HREF_RE: OnceLock<Regex> = OnceLock::new();
+    let anchor = ANCHOR_RE.get_or_init(|| {
+        Regex::new(r#"(?i)\b(?:id|name)\s*=\s*["']([^"']+)["']"#).expect("MOBI anchor pattern")
+    });
+    let href = HREF_RE.get_or_init(|| {
+        Regex::new(r#"(?i)(href\s*=\s*)(["'])([^"']*)(["'])"#).expect("MOBI href pattern")
+    });
     let mut owners = HashMap::new();
     for (index, chapter) in chapters.iter().enumerate() {
         for captures in anchor.captures_iter(&chapter.body) {
@@ -2660,12 +2791,13 @@ fn rewrite_mobi_links(chapters: &mut [MobiChapter]) {
     }
 }
 
-fn build_mobi_epub(
+fn write_mobi_epub<W: Write + std::io::Seek>(
+    sink: W,
     title: &str,
     author: &str,
     chapters: &[MobiChapter],
-    image_items: &[(String, &'static str, Vec<u8>)],
-) -> Result<Vec<u8>, AppError> {
+    image_items: &[(String, &'static str, &[u8])],
+) -> Result<W, AppError> {
     let title = xml_escape(title);
     let author = xml_escape(author);
     let author_element = if author.trim().is_empty() {
@@ -2714,7 +2846,7 @@ fn build_mobi_epub(
         })
         .collect::<String>();
 
-    let mut writer = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let mut writer = ZipWriter::new(sink);
     let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     let deflated = SimpleFileOptions::default();
     writer
@@ -2765,18 +2897,41 @@ fn build_mobi_epub(
     writer
         .finish()
         .map_err(|error| AppError::Archive(error.to_string()))
-        .map(|cursor| cursor.into_inner())
 }
 
+#[cfg(test)]
+fn build_mobi_epub(
+    title: &str,
+    author: &str,
+    chapters: &[MobiChapter],
+    image_items: &[(String, &'static str, Vec<u8>)],
+) -> Result<Vec<u8>, AppError> {
+    let borrowed = image_items
+        .iter()
+        .map(|(path, mime, bytes)| (path.clone(), *mime, bytes.as_slice()))
+        .collect::<Vec<_>>();
+    write_mobi_epub(Cursor::new(Vec::new()), title, author, chapters, &borrowed)
+        .map(Cursor::into_inner)
+}
+
+#[cfg(test)]
 fn validate_generated_epub(
     bytes: &[u8],
+    chapter_count: usize,
+    image_paths: &[&str],
+) -> Result<(), AppError> {
+    validate_generated_epub_reader(Cursor::new(bytes), chapter_count, image_paths)
+}
+
+fn validate_generated_epub_reader<R: Read + std::io::Seek>(
+    reader: R,
     chapter_count: usize,
     image_paths: &[&str],
 ) -> Result<(), AppError> {
     if chapter_count == 0 {
         return Err(AppError::Validation("MOBI 转换没有生成任何章节".to_owned()));
     }
-    let mut archive = ZipArchive::new(Cursor::new(bytes))
+    let mut archive = ZipArchive::new(reader)
         .map_err(|error| AppError::Validation(format!("生成的 EPUB 不是有效 ZIP：{error}")))?;
     if archive.is_empty() {
         return Err(AppError::Validation("生成的 EPUB 为空".to_owned()));
@@ -2833,20 +2988,18 @@ fn validate_generated_epub(
         }
     }
 
+    static REF_RE: OnceLock<Regex> = OnceLock::new();
+    let reference = REF_RE.get_or_init(|| {
+        Regex::new(r#"(?i)\b(?:href|src)\s*=\s*["']([^"']+)["']"#).expect("EPUB reference pattern")
+    });
     let xml_names = names
         .iter()
         .filter(|name| name.ends_with(".xml") || name.ends_with(".opf") || name.ends_with(".xhtml"))
         .cloned()
         .collect::<Vec<_>>();
-    for name in &xml_names {
-        let content = archive_entry_bytes(&mut archive, name)?;
-        validate_xml_document(&content, name)?;
-    }
-
-    let reference =
-        Regex::new(r#"(?i)\b(?:href|src)\s*=\s*["']([^"']+)["']"#).expect("EPUB reference pattern");
     for name in xml_names {
         let content = archive_entry_bytes(&mut archive, &name)?;
+        validate_xml_document(&content, &name)?;
         let text = String::from_utf8_lossy(&content);
         let base = name.rsplit_once('/').map(|(base, _)| base).unwrap_or("");
         for captures in reference.captures_iter(&text) {
@@ -3298,6 +3451,28 @@ mod tests {
             "malformed-test.xhtml",
         )
         .expect("repaired MOBI fragment should be XML");
+    }
+
+    #[test]
+    fn escapes_attribute_quotes_and_blocks_entity_encoded_mobi_urls() {
+        // Direct attribute normalization must escape `"` inside single-quoted
+        // values so a value cannot break out of double quotes and inject attributes.
+        let attrs = normalize_mobi_attributes(r#" title='" onclick="alert(1)'"#);
+        assert_eq!(attrs, r#" title="&quot; onclick=&quot;alert(1)""#);
+
+        let raw = r#"<p title='say "hi"' data-x='" foo="bar'><a href='&#106;avascript:alert(1)'>x</a></p>"#;
+        let normalized = normalize_mobi_markup(raw);
+        let repaired = repair_mobi_fragment(&normalized);
+        assert!(repaired.contains(r#"title="say &quot;hi&quot;""#));
+        assert!(repaired.contains(r#"data-x="&quot; foo=&quot;bar""#));
+        assert!(repaired.contains(r##"href="#""##));
+        assert!(!repaired.contains("&#106;avascript:"));
+        validate_xml_document(
+            format!(r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>{repaired}</body></html>"#)
+                .as_bytes(),
+            "escaped-attrs-test.xhtml",
+        )
+        .expect("escaped attributes must produce valid XML");
     }
 
     #[test]

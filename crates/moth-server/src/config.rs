@@ -16,6 +16,7 @@ pub struct Config {
     pub books_dir: PathBuf,
     pub web_dir: PathBuf,
     pub cookie_secure: bool,
+    pub trust_proxy: bool,
     pub session_ttl_days: u64,
     pub log_directive: String,
 }
@@ -32,6 +33,7 @@ impl Config {
             books_dir: PathBuf::from("books"),
             web_dir: PathBuf::from("web/dist"),
             cookie_secure: false,
+            trust_proxy: false,
             session_ttl_days: 30,
             log_directive: "info".to_owned(),
         }
@@ -58,6 +60,13 @@ impl Config {
                 ))
             })
         })?;
+        let trust_proxy = parse_value(&lookup, "MOTH_TRUST_PROXY", "false", |value| {
+            value.parse::<bool>().map_err(|_| {
+                AppError::Config(format!(
+                    "MOTH_TRUST_PROXY must be true or false, got: {value}"
+                ))
+            })
+        })?;
         let session_ttl_days = parse_value(&lookup, "MOTH_SESSION_TTL_DAYS", "30", |value| {
             let parsed = value.parse::<u64>().map_err(|_| {
                 AppError::Config(format!(
@@ -81,6 +90,7 @@ impl Config {
             books_dir,
             web_dir,
             cookie_secure,
+            trust_proxy,
             session_ttl_days,
             log_directive,
         })

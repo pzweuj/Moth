@@ -39,10 +39,13 @@ async fn main() -> Result<(), moth_server::error::AppError> {
     });
 
     info!(address = %bind_addr, "Moth server listening");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .map_err(Into::into)
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .map_err(Into::into)
 }
 
 #[cfg(unix)]

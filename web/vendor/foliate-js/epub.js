@@ -926,14 +926,55 @@ class Loader {
             for (const el of doc.querySelectorAll('[style]'))
                 el.setAttribute('style',
                     await this.replaceCSS(el.getAttribute('style'), href, parents, options))
-            // Strip any script elements and inline on* event handlers from untrusted EPUB XHTML
-            for (const el of doc.querySelectorAll('script')) el.remove()
+            // Strip active elements, inline on* event handlers, and dangerous URLs from untrusted EPUB content
+            const cspPolicy = "default-src 'none'; script-src 'none'; connect-src 'none'; img-src blob: data:; style-src blob: data: 'unsafe-inline'; font-src blob: data:; media-src blob: data:; frame-src 'none'; object-src 'none'; base-uri 'none'"
+            const isDangerousUrl = value => {
+                if (!value) return false
+                const normalized = value.replace(/[\s\x00-\x1f\x7f]+/g, '').toLowerCase()
+                return normalized.startsWith('javascript:')
+                    || normalized.startsWith('vbscript:')
+                    || normalized.startsWith('data:text/html')
+                    || normalized.startsWith('data:application/xhtml+xml')
+                    || normalized.startsWith('data:image/svg+xml')
+            }
+            for (const el of doc.querySelectorAll('script, iframe, object, embed')) el.remove()
+            if (item.mediaType === MIME.SVG) {
+                for (const el of doc.querySelectorAll('foreignObject, foreignobject')) el.remove()
+                for (const el of doc.querySelectorAll('use')) {
+                    const useHref = el.getAttribute('href') ?? el.getAttributeNS(NS.XLINK, 'href') ?? ''
+                    const trimmed = useHref.trim()
+                    if (trimmed && !trimmed.startsWith('#')) el.remove()
+                }
+                for (const el of doc.querySelectorAll('set, animate, animateMotion, animateTransform')) {
+                    const targetAttr = (el.getAttribute('attributeName') ?? '').trim().toLowerCase()
+                    if (!targetAttr || targetAttr === 'href' || targetAttr.endsWith(':href') || targetAttr.startsWith('on')) {
+                        el.remove()
+                    }
+                }
+            }
             for (const el of doc.querySelectorAll('*')) {
                 for (const attr of Array.from(el.attributes)) {
-                    if (attr.name.toLowerCase().startsWith('on')) {
+                    const lower = attr.name.toLowerCase()
+                    if (lower.startsWith('on')) {
+                        el.removeAttribute(attr.name)
+                    } else if (
+                        (lower === 'href' || lower === 'xlink:href' || lower === 'src' || lower === 'action' || lower === 'formaction')
+                        && isDangerousUrl(attr.value)
+                    ) {
                         el.removeAttribute(attr.name)
                     }
                 }
+            }
+            // Standalone SVG documents ignore <meta http-equiv="Content-Security-Policy">.
+            // For top-level SVG spine chapters (no parent document), wrap the sanitized
+            // <svg> inside an XHTML document so the browser enforces the CSP.
+            if (item.mediaType === MIME.SVG) {
+                const svgMarkup = new XMLSerializer().serializeToString(doc.documentElement ?? doc)
+                if (parents.length === 0) {
+                    const wrapped = `<?xml version="1.0" encoding="utf-8"?><html xmlns="${NS.XHTML}"><head><meta http-equiv="Content-Security-Policy" content="${cspPolicy}" /><style>html,body{margin:0;padding:0;width:100%;height:100%;}svg{max-width:100%;height:auto;display:block;}</style></head><body>${svgMarkup}</body></html>`
+                    return this.createURL(href, wrapped, MIME.XHTML, parent, options)
+                }
+                return this.createURL(href, svgMarkup, MIME.SVG, parent, options)
             }
             // The parent application must allow host-installed event handlers
             // in WebKit, but book scripts and network access remain disabled.
@@ -949,7 +990,7 @@ class Loader {
             if (head) {
                 const policy = doc.createElement('meta')
                 policy.setAttribute('http-equiv', 'Content-Security-Policy')
-                policy.setAttribute('content', "default-src 'none'; script-src 'none'; connect-src 'none'; img-src blob: data:; style-src blob: data: 'unsafe-inline'; font-src blob: data:; media-src blob: data:; frame-src 'none'; object-src 'none'; base-uri 'none'")
+                policy.setAttribute('content', cspPolicy)
                 head.prepend(policy)
             }
             const result = new XMLSerializer().serializeToString(doc)

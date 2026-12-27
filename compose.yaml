@@ -1,7 +1,8 @@
 services:
   moth:
     image: ghcr.io/pzweuj/moth:latest
-    user: "0:0"
+    # Runs as the image's non-root `moth` user (10001:10001). Ensure `./data`
+    # is writable by 10001:10001 (e.g., `chown -R 10001:10001 ./data`).
     ports:
       - "8080:8080"
     volumes:

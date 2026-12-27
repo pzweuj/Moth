@@ -205,24 +205,28 @@ async fn thumbnails_recheck_cache_after_waiting_and_accept_rgba() {
     let target = temp.path().join("thumbnails/0.jpg");
     let slots = Arc::new(Semaphore::new(1));
     let archives = Arc::new(CbzArchiveCache::default());
-    let (first, second) = tokio::join!(
-        ensure_page_thumbnail(
-            slots.clone(),
-            archives.clone(),
-            source,
-            "page".into(),
-            target.clone()
-        ),
-        ensure_page_thumbnail(
-            slots.clone(),
-            archives,
-            temp.path().join("missing"),
-            "page".into(),
-            target.clone()
-        ),
-    );
-    first.unwrap();
-    second.unwrap();
+    // Hold the permit briefly so `first` queues behind it before `second` starts,
+    // making the FIFO ordering deterministic.
+    let gate = slots.clone().acquire_owned().await.unwrap();
+    let first = tokio::spawn(ensure_page_thumbnail(
+        slots.clone(),
+        archives.clone(),
+        source,
+        "page".into(),
+        target.clone(),
+    ));
+    tokio::task::yield_now().await;
+    let second = tokio::spawn(ensure_page_thumbnail(
+        slots.clone(),
+        archives,
+        temp.path().join("missing"),
+        "page".into(),
+        target.clone(),
+    ));
+    tokio::task::yield_now().await;
+    drop(gate);
+    first.await.unwrap().unwrap();
+    second.await.unwrap().unwrap();
     let result = image::open(&target).unwrap();
     assert_eq!((result.width(), result.height()), (160, 240));
     assert_eq!(slots.available_permits(), 1);
@@ -230,6 +234,89 @@ async fn thumbnails_recheck_cache_after_waiting_and_accept_rgba() {
         std::fs::read_dir(target.parent().unwrap()).unwrap().count(),
         1
     );
+}
+
+#[tokio::test]
+async fn transient_io_error_does_not_cache_placeholder_thumbnail() {
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("thumbnails/0.jpg");
+    let slots = Arc::new(Semaphore::new(1));
+    let archives = Arc::new(CbzArchiveCache::default());
+
+    let err = ensure_page_thumbnail(
+        slots.clone(),
+        archives,
+        temp.path().join("unavailable.cbz"),
+        "page".into(),
+        target.clone(),
+    )
+    .await
+    .expect_err("transient I/O error must not succeed with placeholder");
+    assert!(matches!(err, AppError::Io(_)));
+    assert!(
+        !target.exists(),
+        "transient I/O error must not write placeholder to disk cache"
+    );
+    assert_eq!(slots.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn windows_backslash_cbz_entries_work_for_dimensions_stream_and_thumbnail() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("win.cbz");
+    let image_bytes = png(320, 480);
+    zip_fixture(&source, &[(r"vol1\001.png", &image_bytes)]);
+
+    let db = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_lazy("sqlite::memory:")
+        .unwrap();
+    let state = AppState::new(crate::config::Config::for_test(temp.path().into()), db);
+
+    // Works both with preserved raw backslash names and legacy slash-normalized DB rows.
+    for stored_name in [r"vol1\001.png", "vol1/001.png"] {
+        let pages = [PageInfo {
+            idx: 0,
+            path: stored_name.to_owned(),
+            mime: "image/png".to_owned(),
+            width: None,
+            height: None,
+        }];
+        let dims = page_dimensions(&state, stored_name, source.clone(), &pages)
+            .await
+            .unwrap();
+        assert_eq!(dims, vec![Some((320, 480))]);
+
+        let (size, mut stream) = cbz_page_stream(
+            source.clone(),
+            stored_name.to_owned(),
+            state.page_streams.clone(),
+            state.cbz_archives.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(size, image_bytes.len() as u64);
+        let mut received = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            received.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(received, image_bytes);
+
+        let thumb = temp.path().join(format!(
+            "thumb-{}.jpg",
+            stored_name.replace(['\\', '/'], "_")
+        ));
+        ensure_page_thumbnail(
+            state.image_tasks.clone(),
+            state.cbz_archives.clone(),
+            source.clone(),
+            stored_name.to_owned(),
+            thumb.clone(),
+        )
+        .await
+        .unwrap();
+        let decoded = image::open(&thumb).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (160, 240));
+    }
 }
 
 #[tokio::test]

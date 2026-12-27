@@ -71,4 +71,68 @@ describe("EPUB security sanitization", () => {
     URL.createObjectURL = originalCreateObjectURL;
     URL.revokeObjectURL = originalRevokeObjectURL;
   });
+
+  it("sanitizes SVG spine chapters and wraps them in XHTML with CSP", async () => {
+    let capturedBlobContent: string | null = null;
+    let capturedBlobType: string | null = null;
+    const originalCreateObjectURL = URL.createObjectURL;
+    const originalRevokeObjectURL = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn((blob: Blob) => {
+      capturedBlobType = blob.type;
+      const reader = new FileReader();
+      reader.onload = () => {
+        capturedBlobContent = reader.result as string;
+      };
+      reader.readAsText(blob);
+      return "blob:svg-security-test-url";
+    });
+    URL.revokeObjectURL = vi.fn();
+
+    const svgPackage = `<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>SVG test</dc:title></metadata>
+  <manifest>
+    <item id="svg-ch" href="page.svg" media-type="image/svg+xml" />
+  </manifest>
+  <spine><itemref idref="svg-ch" /></spine>
+</package>`;
+
+    const maliciousSvg = `<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" onload="evil()">
+  <script>evil()</script>
+  <foreignObject><div xmlns="http://www.w3.org/1999/xhtml"><iframe src="https://evil.example"/></div></foreignObject>
+  <use xlink:href="https://evil.example/sprite.svg#icon" />
+  <use href="#safe-symbol" />
+  <rect id="safe-symbol" width="10" height="10" />
+</svg>`;
+
+    const loadText = vi.fn(async (name: string) => ({
+      "META-INF/container.xml": CONTAINER,
+      "OPS/package.opf": svgPackage,
+      "OPS/page.svg": maliciousSvg,
+    }[name] ?? null));
+    const loadBlob = vi.fn(async () => null);
+    const getSize = vi.fn(() => 100);
+
+    const epub = await new EPUB({ loadText, loadBlob, getSize }).init();
+    const url = await epub.sections[0].load();
+    expect(url).toBe("blob:svg-security-test-url");
+
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(capturedBlobType).toBe("application/xhtml+xml");
+    expect(capturedBlobContent).not.toBeNull();
+    expect(capturedBlobContent).toContain("Content-Security-Policy");
+    expect(capturedBlobContent).toContain("script-src 'none'");
+    expect(capturedBlobContent).not.toContain("<script");
+    expect(capturedBlobContent).not.toContain("foreignObject");
+    expect(capturedBlobContent).not.toContain("onload");
+    expect(capturedBlobContent).not.toContain("https://evil.example");
+    expect(capturedBlobContent).toContain("#safe-symbol");
+
+    epub.sections[0].unload();
+    epub.destroy();
+    URL.createObjectURL = originalCreateObjectURL;
+    URL.revokeObjectURL = originalRevokeObjectURL;
+  });
 });

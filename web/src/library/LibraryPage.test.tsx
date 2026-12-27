@@ -35,6 +35,7 @@ function renderLibrary(cache = new LibraryPageCache(), path = "/") {
 }
 
 beforeEach(() => {
+  localStorage.clear();
   vi.spyOn(api, "home").mockResolvedValue(home);
   vi.spyOn(api, "browse").mockImplementation(async path => directory(path ?? ""));
   vi.spyOn(api, "scanStatus").mockResolvedValue(idle);
@@ -174,5 +175,34 @@ describe("library navigation", () => {
       "/api/v1/publications/7/pages/3/thumbnail?v=core-v2-cbz-auto-abc",
     );
     expect(pageThumbnailUrl(7, 3)).toBe("/api/v1/publications/7/pages/3/thumbnail");
+  });
+
+  it("switches book display between grid and list mode and persists the choice", async () => {
+    const { container } = renderLibrary();
+    await screen.findByRole("link", { name: /第一卷/ });
+
+    const toggle = screen.getByRole("button", { name: "切换书籍视图" });
+    expect(toggle).toHaveTextContent("列表");
+    expect(toggle).toHaveAttribute("aria-pressed", "false");
+    expect(container.querySelector('[data-book-view="grid"]')).toHaveClass("book-grid");
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveTextContent("网格");
+    expect(toggle).toHaveAttribute("aria-pressed", "true");
+    expect(localStorage.getItem("moth:book-view")).toBe("list");
+    expect(container.querySelector('[data-book-view="list"]')).toHaveClass("book-list");
+    expect(container.querySelector(".book-card--list")).toBeInTheDocument();
+    expect(container.querySelector(".book-format-badge")).toHaveTextContent("TXT");
+
+    // Switching to browse view preserves list mode.
+    fireEvent.click(screen.getByRole("link", { name: "切换到B" }));
+    await screen.findByRole("link", { name: /B的书/ });
+    expect(container.querySelector('[data-book-view="list"]')).toHaveClass("book-list");
+
+    // Re-mounting restores saved list mode from localStorage.
+    cleanup();
+    const second = renderLibrary();
+    await screen.findByRole("link", { name: /第一卷/ });
+    expect(second.container.querySelector('[data-book-view="list"]')).toHaveClass("book-list");
   });
 });
