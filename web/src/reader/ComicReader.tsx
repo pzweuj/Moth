@@ -4,6 +4,7 @@ import type { ComicSettings } from "./settings";
 import type { ReaderNavigationRequest } from "./navigation";
 import type { ReaderReadingState } from "./readingState";
 import { installReaderKeyboard, type ReaderKeyboardAction } from "./keyboard";
+import { useComicPages } from "./useComicPages";
 
 type Props = {
   detail: BookDetail;
@@ -49,13 +50,21 @@ export function ComicReader({ detail, progress, settings, navigationRequest, onC
   const [index, setIndex] = useState(initialPage);
   const [windowPages, setWindowPages] = useState<Set<number>>(() => new Set(pageCount ? [initialPage] : []));
   const [measuredSizes, setMeasuredSizes] = useState<Map<number, { width: number; height: number }>>(() => new Map());
-  const [failed, setFailed] = useState<Set<number>>(() => new Set());
-  const [retryNonce, setRetryNonce] = useState<Map<number, number>>(() => new Map());
   const [imageLoading, setImageLoading] = useState(true);
   const [webtoonStart, setWebtoonStart] = useState(initialPage === 0 && initialPosition.progress <= 0);
   const [webtoonEnd, setWebtoonEnd] = useState(false);
   const [webtoonProgress, setWebtoonProgress] = useState(() => clampProgress((initialPage + 1) / Math.max(1, pageCount)));
   const [webtoonVisiblePages, setWebtoonVisiblePages] = useState<number[]>(() => pageCount ? [initialPage] : []);
+  const visible = useMemo(() => settings.mode === "webtoon"
+    ? detail.pages.map((_, page) => page)
+    : settings.mode === "double"
+      ? [index, index + 1].filter((page) => page < pageCount)
+      : pageCount ? [index] : [], [detail.pages, index, pageCount, settings.mode]);
+  const foreground = useMemo(() => {
+    if (settings.mode !== "webtoon" || !pageCount) return visible;
+    return webtoonVisiblePages.includes(index) ? webtoonVisiblePages : [index];
+  }, [index, pageCount, settings.mode, visible, webtoonVisiblePages]);
+  const { urls, failed, retry, fail } = useComicPages(detail.id, pageCount, foreground);
   const contentRef = useRef<HTMLDivElement>(null);
   const pageRefs = useRef(new Map<number, HTMLDivElement>());
   const windowPagesRef = useRef(new Set<number>(pageCount ? [initialPage] : []));
@@ -433,28 +442,13 @@ export function ComicReader({ detail, progress, settings, navigationRequest, onC
   moveRef.current = move;
 
   const retryPage = (page: number) => {
-    setFailed((current) => {
-      if (!current.has(page)) return current;
-      const next = new Set(current);
-      next.delete(page);
-      return next;
-    });
-    setRetryNonce((current) => {
-      const next = new Map(current);
-      next.set(page, (next.get(page) ?? 0) + 1);
-      return next;
-    });
+    retry(page);
     if (settings.mode === "webtoon") {
       retainWebtoonPage(page);
       updateWebtoonWindow();
     }
   };
 
-  const visible = useMemo(() => settings.mode === "webtoon"
-    ? detail.pages.map((_, page) => page)
-    : settings.mode === "double"
-      ? [index, index + 1].filter((page) => page < pageCount)
-      : pageCount ? [index] : [], [detail.pages, index, pageCount, settings.mode]);
   const step = settings.mode === "double" ? 2 : 1;
   const displayedProgress = settings.mode === "webtoon"
     ? webtoonProgress
@@ -528,7 +522,6 @@ export function ComicReader({ detail, progress, settings, navigationRequest, onC
           const pageStyle = settings.mode === "webtoon" || hasInfoDimensions
             ? { aspectRatio }
             : undefined;
-          const attempt = retryNonce.get(page) ?? 0;
           return <div className="comic-page" data-page={page} key={page} ref={(node) => {
             if (node) pageRefs.current.set(page, node);
             else pageRefs.current.delete(page);
@@ -536,7 +529,7 @@ export function ComicReader({ detail, progress, settings, navigationRequest, onC
             {failed.has(page) && (settings.mode !== "webtoon" || windowPages.has(page))
               ? <div className="reader-error"><p>第 {page + 1} 页加载失败</p><button className="reader-control-button reader-control-button--danger" type="button" onClick={() => retryPage(page)}>重试</button></div>
               : settings.mode !== "webtoon" || windowPages.has(page)
-                ? <img key={`${page}-${attempt}`} src={`/api/v1/publications/${detail.id}/pages/${page}${attempt ? `?retry=${attempt}` : ""}`} draggable={false} alt={`第 ${page + 1} 页`} loading="eager" decoding="async" onLoad={(event) => {
+                ? <img src={urls.get(page)} draggable={false} alt={`第 ${page + 1} 页`} loading="eager" decoding="async" onLoad={(event) => {
                   if (settings.mode !== "webtoon" || page === indexRef.current) setImageLoading(false);
                   const image = event.currentTarget;
                   if (!hasInfoDimensions && image.naturalWidth > 0 && image.naturalHeight > 0) {
@@ -568,7 +561,7 @@ export function ComicReader({ detail, progress, settings, navigationRequest, onC
                   }
                 }} onError={() => {
                   if (settings.mode !== "webtoon" || page === indexRef.current) setImageLoading(false);
-                  setFailed((current) => new Set(current).add(page));
+                  fail(page);
                 }} />
                 : <div className="comic-page-placeholder" aria-hidden="true" />}
           </div>;

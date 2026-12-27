@@ -30,6 +30,33 @@ describe("useProgressSaver", () => {
   });
   afterEach(() => vi.useRealTimers());
 
+  it("keeps only the latest offline position and flushes it once on reconnect", async () => {
+    render(<Harness />);
+    fireEvent(window, new Event("offline"));
+    fireEvent.click(screen.getByText("save one"));
+    await act(async () => { vi.advanceTimersByTime(1000); });
+    fireEvent.click(screen.getByText("save two"));
+    await act(async () => { vi.advanceTimersByTime(1000); });
+    expect(saveProgress).not.toHaveBeenCalled();
+    fireEvent(window, new Event("online"));
+    await settle();
+    fireEvent(window, new Event("online"));
+    expect(saveProgress).toHaveBeenCalledTimes(1);
+    expect(saveProgress.mock.calls[0][1].position.page_index).toBe(2);
+  });
+
+  it("retries transient failures without an online event and stops once confirmed", async () => {
+    saveProgress.mockRejectedValueOnce(new TypeError("network unavailable"));
+    render(<Harness />);
+    fireEvent.click(screen.getByText("save one"));
+    await act(async () => { await vi.advanceTimersByTimeAsync(450); });
+    expect(screen.getByRole("status")).toHaveTextContent("进度保存失败");
+    await act(async () => { await vi.advanceTimersByTimeAsync(32000); });
+    expect(saveProgress).toHaveBeenCalledTimes(2);
+    expect(saveProgress.mock.calls[1][1]).toEqual(saveProgress.mock.calls[0][1]);
+    expect(screen.getByRole("status")).toBeEmptyDOMElement();
+  });
+
   it("debounces rapid updates to the latest position", async () => {
     render(<Harness />);
     fireEvent.click(screen.getByRole("button", { name: "save one" }));

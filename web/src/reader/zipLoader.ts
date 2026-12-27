@@ -26,6 +26,7 @@ export async function makeRangeLoader(
   url: string,
   signal?: AbortSignal,
   contentVersion?: string,
+  getPrefetchSignal?: () => AbortSignal | undefined,
 ): Promise<ZipLoader> {
   configure({ useWebWorkers: false });
   const reader = new ZipReader(
@@ -33,7 +34,9 @@ export async function makeRangeLoader(
       fetch: (input, init) => {
         const headers = new Headers(init?.headers);
         if (contentVersion) headers.set("If-Match", `"${contentVersion}"`);
-        return fetchWithTimeout(input, { ...init, headers, signal, credentials: "same-origin" });
+        // Section extraction is serialized. Cancel a speculative range read
+        // on navigation without aborting the shared archive reader.
+        return fetchWithTimeout(input, { ...init, headers, signal: getPrefetchSignal?.() ?? signal, cache: "no-store" });
       },
     }),
   );

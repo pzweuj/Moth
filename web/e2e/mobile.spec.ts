@@ -78,6 +78,12 @@ test("mobile CBZ tap, swipe, jump, retry, RTL spreads and restore load actual im
   await login(page, app.url);
   await waitForScan(page, app.url);
   const cbz = (await homePublications(page, app.url)).find((book) => book.source_format === "cbz")!;
+  // Intercept before opening the book, including speculative requests.
+  let failed = false;
+  await page.route(`**/api/v1/publications/${cbz.id}/pages/7`, async (route) => {
+    failed = true;
+    await route.fulfill({ status: 500, body: "temporary failure" });
+  });
   await page.goto(`${app.url}/reader/${cbz.id}`);
   const loaded = async (index: number) => {
     const img = page.locator(`.comic-page[data-page="${index}"] img`);
@@ -106,20 +112,17 @@ test("mobile CBZ tap, swipe, jump, retry, RTL spreads and restore load actual im
     await loaded(5);
     await session.detach();
   }
+  await page.touchscreen.tap(middle.x, middle.y);
   await page.getByRole("button", { name: "打开页码", exact: true }).click();
   await page.locator(".reader-navigation-item").filter({ hasText: "第 7 页" }).click();
   await loaded(6);
-  let failed = false;
-  await page.route(`**/api/v1/publications/${cbz.id}/pages/7`, async (route) => {
-    failed = true;
-    await route.fulfill({ status: 500, body: "temporary failure" });
-  });
   await page.touchscreen.tap(right.x, right.y);
   await expect(page.getByRole("button", { name: "重试", exact: true })).toBeVisible();
   expect(failed).toBe(true);
   await page.unroute(`**/api/v1/publications/${cbz.id}/pages/7`);
   await page.getByRole("button", { name: "重试", exact: true }).tap();
   await loaded(7);
+  await page.touchscreen.tap(middle.x, middle.y);
   await page.getByRole("button", { name: "阅读设置", exact: true }).click();
   await page.getByLabel("漫画模式", { exact: true }).selectOption("double");
   await page.getByLabel("阅读方向", { exact: true }).selectOption("rtl");
@@ -251,6 +254,7 @@ for (const fixed of [false, true]) {
         return view.renderer.getContents().some(({ doc }) => {
           const frame = doc.defaultView?.frameElement as HTMLIFrameElement;
           const rect = frame.getBoundingClientRect();
+          if (!rect.width || !rect.height) return false;
           const localX = (point.x - rect.left) * frame.offsetWidth / rect.width;
           const localY = (point.y - rect.top) * frame.offsetHeight / rect.height;
           return !!doc.elementFromPoint(localX, localY)?.closest("img,svg,image");

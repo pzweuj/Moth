@@ -18,10 +18,11 @@ type ProgressSaver = {
   flush: () => Promise<void>;
   retry: () => Promise<void>;
   error: string;
+  offline: boolean;
 };
 
 const DEBOUNCE_MS = 450;
-const SAVE_ERROR = "进度保存失败，请检查服务器连接后继续阅读";
+const SAVE_ERROR = "进度保存失败，请检查服务器连接";
 
 function newWriterId(): string {
   // getRandomValues also works when a local installation is served over HTTP.
@@ -35,6 +36,9 @@ export function useProgressSaver({ publicationId, contentVersion }: Options): Pr
   const latest = useRef<PendingWrite | null>(null);
   const mounted = useRef(false);
   const [error, setError] = useState("");
+  const [offline, setOffline] = useState(() => !navigator.onLine);
+  const disconnected = useRef(offline);
+  const retryDelay = useRef(2000);
 
   const send = useCallback((pending: PendingWrite): Promise<void> => {
     if (pending.confirmed) return Promise.resolve();
@@ -44,10 +48,23 @@ export function useProgressSaver({ publicationId, contentVersion }: Options): Pr
     pending.request = api.saveProgress(pending.publicationId, pending.value, { keepalive: true })
       .then(() => {
         pending.confirmed = true;
-        if (mounted.current && latest.current === pending) setError("");
+        if (mounted.current && latest.current === pending) {
+          retryDelay.current = 2000;
+          setError("");
+        }
       })
       .catch(reason => {
-        if (mounted.current && latest.current === pending) setError(SAVE_ERROR);
+        if (mounted.current && latest.current === pending) {
+          setError(SAVE_ERROR);
+          // A server outage or Wi-Fi handoff may never emit an online event.
+          if (!disconnected.current && (!reason?.status || reason.status >= 500)) {
+            timer.current = window.setTimeout(() => {
+              timer.current = null;
+              if (latest.current === pending && !disconnected.current) void send(pending).catch(() => undefined);
+            }, retryDelay.current);
+            retryDelay.current = Math.min(30000, retryDelay.current * 2);
+          }
+        }
         throw reason;
       })
       .finally(() => { pending.request = undefined; });
@@ -79,10 +96,11 @@ export function useProgressSaver({ publicationId, contentVersion }: Options): Pr
     latest.current = pending;
     setError("");
     if (timer.current !== null) window.clearTimeout(timer.current);
+    if (disconnected.current) return;
     timer.current = window.setTimeout(() => {
       timer.current = null;
       queue.current = queue.current.then(() => {
-        if (latest.current === pending) return send(pending);
+        if (latest.current === pending && !disconnected.current) return send(pending);
       }).catch(() => undefined);
     }, DEBOUNCE_MS);
   }, [contentVersion, publicationId, send]);
@@ -94,13 +112,28 @@ export function useProgressSaver({ publicationId, contentVersion }: Options): Pr
 
   useEffect(() => {
     mounted.current = true;
+    setError("");
+    const onOffline = () => {
+      disconnected.current = true;
+      setOffline(true);
+    };
+    const onOnline = () => {
+      disconnected.current = false;
+      setOffline(false);
+      retryDelay.current = 2000;
+      void flush().catch(() => undefined);
+    };
     const onPageHide = () => { void flush().catch(() => undefined); };
     const onVisibilityChange = () => {
       if (document.visibilityState === "hidden") onPageHide();
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
     window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("offline", onOffline);
+    window.addEventListener("online", onOnline);
     return () => {
+      window.removeEventListener("offline", onOffline);
+      window.removeEventListener("online", onOnline);
       document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener("pagehide", onPageHide);
       mounted.current = false;
@@ -109,5 +142,5 @@ export function useProgressSaver({ publicationId, contentVersion }: Options): Pr
     };
   }, [flush, publicationId]);
 
-  return { save, flush, retry, error };
+  return { save, flush, retry, error, offline };
 }

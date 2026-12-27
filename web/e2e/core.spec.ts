@@ -55,14 +55,47 @@ test("TXT and CBZ readers use the online publication API", async ({ page, app })
     return (await progress.json())?.position?.type ?? "";
   }).toBe("txt");
   await page.goto(`${app.url}/reader/${cbz!.id}`);
-  await expect(page.locator(".comic-page img").first()).toHaveAttribute("src", /\/pages\/0/);
+  await expect(page.locator('.comic-page[data-page="0"] img')).toHaveAttribute("src", /^blob:/);
   await page.getByRole("button", { name: "下一页", exact: true }).click();
-  await expect(page.locator(".comic-page img").first()).toHaveAttribute("src", /\/pages\/1/);
+  await expect(page.locator('.comic-page[data-page="1"] img')).toHaveAttribute("src", /^blob:/);
   await expect.poll(async () => page.locator(".comic-page img").first().evaluate((image) => (image as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
   await page.getByRole("button", { name: "阅读设置", exact: true }).click();
   await expect(page.getByLabel("漫画模式", { exact: true })).toBeVisible();
   await page.getByLabel("漫画模式", { exact: true }).selectOption("double");
   await page.getByLabel("漫画模式", { exact: true }).selectOption("webtoon");
+});
+
+test("TXT and CBZ keep reading offline and sync the latest position when reconnected", async ({ page, app, context }) => {
+  await login(page, app.url);
+  await waitForScan(page, app.url);
+  const books = await homePublications(page, app.url);
+  for (const format of ["txt", "cbz"]) {
+    const book = books.find((entry) => entry.source_format === format)!;
+    const path = `/api/v1/publications/${book.id}`;
+    const last = page.waitForResponse((response) => response.url().includes(path + (format === "txt" ? "/chapters/2" : "/pages/7")));
+    await page.goto(`${app.url}/reader/${book.id}`);
+    await (await last).finished();
+    await page.waitForLoadState("networkidle");
+    await context.setOffline(true);
+    await expect(page.locator(".reader-offline")).toBeVisible();
+    if (format === "txt") {
+      await page.getByRole("button", { name: "打开章节", exact: true }).click();
+      await page.locator(".reader-navigation-item").nth(2).click();
+      await readingFrame(page, "第三章 归来");
+    } else {
+      for (let index = 1; index <= 3; index++) {
+        await page.getByRole("button", { name: "下一页", exact: true }).click();
+        const img = page.locator(`.comic-page[data-page="${index}"] img`);
+        await expect.poll(() => img.evaluate((node: HTMLImageElement) => node.naturalWidth)).toBeGreaterThan(0);
+      }
+    }
+    await context.setOffline(false);
+    await expect(page.locator(".reader-offline")).toHaveCount(0);
+    await expect.poll(async () => {
+      const value = await (await page.request.get(app.url + path + "/progress")).json();
+      return format === "txt" ? value?.position?.chapter_index : value?.position?.page_index;
+    }).toBe(format === "txt" ? 2 : 3);
+  }
 });
 
 test("hidden bookshelf is available through the collapsed more-shelves entry", async ({ page, app }) => {

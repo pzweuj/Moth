@@ -244,6 +244,7 @@ a { color: inherit; }
 .comic-double .comic-pages { flex-direction: row; flex-wrap: nowrap; }
 .comic-double .comic-page { flex: 1 1 0; width: 0; }
 .comic-pages img { display: block; height: auto; max-height: var(--comic-page-height); max-width: 100%; object-fit: contain; width: auto; }
+.comic-pages img:not([src]) { opacity: 0; }
 .comic-width .comic-pages img { max-height: none; width: 100%; }
 .comic-height .comic-pages img { height: var(--comic-page-height); max-height: 100%; max-width: 100%; width: auto; }
 .comic-webtoon .reader-content { padding-bottom: max(18px, env(safe-area-inset-bottom)); }
@@ -322,3 +323,5 @@ a { color: inherit; }
 }
 
 .comic-single .reader-content, .comic-double .reader-content { touch-action: pan-y pinch-zoom; }
+.reader-offline { position: absolute; z-index: 40; top: max(10px, env(safe-area-inset-top)); left: 50%; transform: translateX(-50%); width: max-content; max-width: 92%; padding: 6px 10px; border-radius: 8px; background: var(--app-text); color: var(--app-bg); font-size: 12px; pointer-events: none; animation: reader-notice-fade .25s 5s forwards; }
+@keyframes reader-notice-fade { to { opacity: 0; visibility: hidden; } }

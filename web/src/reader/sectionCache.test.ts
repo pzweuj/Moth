@@ -11,6 +11,40 @@ function fixture(count = 8, fixed = false) {
 }
 
 describe("EPUB section cache", () => {
+  it("fills the five-chapter TXT window after reconnecting", async () => {
+    const sections = Array.from({ length: 9 }, (_, index) => ({
+      load: vi.fn(async () => `blob:${index}`), unload: vi.fn(),
+    }));
+    const originals = sections.map(section => section.load);
+    originals[1].mockRejectedValueOnce(new Error("offline"));
+    const cache = cacheSections(sections, false, { ahead: 5 });
+    await sections[0].load();
+    cache.relocate(0);
+    await vi.waitFor(() => expect(originals[1]).toHaveBeenCalledTimes(1));
+    window.dispatchEvent(new Event("online"));
+    await vi.waitFor(() => expect(originals[5]).toHaveBeenCalledTimes(1));
+    expect(originals[6]).not.toHaveBeenCalled();
+    expect(await sections[5].load()).toBe("blob:5");
+    expect(originals[5]).toHaveBeenCalledTimes(1);
+    await cache.destroy();
+  });
+
+  it("interrupts an unrelated speculative request on a foreground jump", async () => {
+    const { originals, sections, cache } = fixture();
+    let aborted = false;
+    originals[1].load.mockImplementation(async (options?: { signal?: AbortSignal }) =>
+      new Promise<string>((_, reject) => options?.signal?.addEventListener("abort", () => {
+        aborted = true;
+        reject(new Error("cancelled"));
+      })));
+    await sections[0].load();
+    cache.relocate(0);
+    await vi.waitFor(() => expect(originals[1].load).toHaveBeenCalled());
+    expect(await sections[7].load()).toBe("blob:section-7");
+    expect(aborted).toBe(true);
+    expect(originals[2].load).not.toHaveBeenCalled();
+    await cache.destroy();
+  });
   it("prepares the next section and reuses images when turning back", async () => {
     const { originals, sections, cache } = fixture();
     await sections[0].load();
@@ -95,9 +129,9 @@ describe("EPUB section cache", () => {
     const { originals, sections, cache } = fixture(20, true);
     await sections[2].load(); await sections[3].load();
     cache.relocate(3);
-    await vi.waitFor(() => expect(originals[5].load).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(originals[6].load).toHaveBeenCalledTimes(1));
     expect(originals[2].unload).not.toHaveBeenCalled();
-    expect(originals.slice(6).every((section) => section.load.mock.calls.length === 0)).toBe(true);
+    expect(originals.slice(7).every((section) => section.load.mock.calls.length === 0)).toBe(true);
     await cache.destroy();
     for (const section of originals.slice(2, 6)) expect(section.unload).toHaveBeenCalledTimes(1);
   });

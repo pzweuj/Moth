@@ -1,6 +1,6 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useState, type ComponentProps } from "react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ComicReader } from "./ComicReader";
 import type { BookDetail } from "../api";
 
@@ -33,6 +33,54 @@ function mockContentBounds() {
 const touch = (x: number, y = 200) => ({ identifier: 1, clientX: x, clientY: y });
 
 describe("ComicReader page navigation", () => {
+  beforeEach(() => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => ({
+      ok: true, blob: async () => ({ url, size: 100 }),
+    })));
+    vi.stubGlobal("URL", class extends URL {
+      static createObjectURL = vi.fn((blob: Blob) => "blob:" + (blob as Blob & { url: string }).url);
+      static revokeObjectURL = vi.fn();
+    });
+  });
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("keeps eight pages ahead, reuses two behind, and releases all URLs on close", async () => {
+    const pages = Array.from({ length: 20 }, (_, idx) => ({ ...detail.pages[0], idx }));
+    const view = render(<ComicReader detail={{ ...detail, pages }} settings={settings} navigationRequest={null}
+      onProgress={vi.fn()} onCurrentPageChange={vi.fn()} />);
+    await waitFor(() => expect(URL.createObjectURL).toHaveBeenCalledTimes(9));
+    expect(fetch).toHaveBeenCalledTimes(9);
+    for (let i = 1; i <= 3; i++) {
+      fireEvent.click(screen.getByText("下一页"));
+      await waitFor(() => expect(URL.createObjectURL).toHaveBeenCalledTimes(9 + i));
+    }
+    expect(URL.revokeObjectURL).toHaveBeenCalledTimes(1);
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:/api/v1/publications/7/pages/0");
+    fireEvent.click(screen.getByText("上一页"));
+    fireEvent.click(screen.getByText("上一页"));
+    expect(screen.getByAltText("第 2 页")).toHaveAttribute("src", "blob:/api/v1/publications/7/pages/1");
+    expect(fetch).toHaveBeenCalledTimes(12);
+    view.unmount();
+    expect(URL.revokeObjectURL).toHaveBeenCalledTimes(12);
+  });
+
+  it("stops speculative work at the byte budget but allows a large foreground page", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => ({
+      ok: true, blob: async () => ({ url, size: 33 * 1024 * 1024 }),
+    })));
+    render(<ComicReader detail={detail} settings={settings} navigationRequest={null}
+      onProgress={vi.fn()} onCurrentPageChange={vi.fn()} />);
+    await waitFor(() => expect(screen.getByAltText("第 1 页")).toHaveAttribute("src"));
+    expect(fetch).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByText("下一页"));
+    await waitFor(() => expect(screen.getByAltText("第 2 页")).toHaveAttribute("src"));
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(URL.revokeObjectURL).toHaveBeenCalledTimes(1);
+  });
+
   it("loads a newly selected page without remounting", async () => {
     render(
       <ComicReader
@@ -45,9 +93,9 @@ describe("ComicReader page navigation", () => {
       />,
     );
 
-    await waitFor(() => expect(screen.getByAltText("第 1 页")).toHaveAttribute("src", "/api/v1/publications/7/pages/0"));
+    await waitFor(() => expect(screen.getByAltText("第 1 页")).toHaveAttribute("src", "blob:/api/v1/publications/7/pages/0"));
     fireEvent.click(screen.getByRole("button", { name: "下一页" }));
-    await waitFor(() => expect(screen.getByAltText("第 2 页")).toHaveAttribute("src", "/api/v1/publications/7/pages/1"));
+    await waitFor(() => expect(screen.getByAltText("第 2 页")).toHaveAttribute("src", "blob:/api/v1/publications/7/pages/1"));
   });
 
   it("uses the outer left and right click zones for paginated CBZ pages", async () => {
@@ -72,7 +120,7 @@ describe("ComicReader page navigation", () => {
     await waitFor(() => expect(screen.getByAltText("第 1 页")).toBeInTheDocument());
   });
 
-  it("handles jumps, odd final spreads, mode changes, retry and restored progress", () => {
+  it("handles jumps, odd final spreads, mode changes, retry and restored progress", async () => {
     const onProgress = vi.fn();
     let props: ComponentProps<typeof ComicReader> = {
       detail, settings, navigationRequest: null, onCurrentPageChange: vi.fn(), onProgress,
@@ -90,16 +138,17 @@ describe("ComicReader page navigation", () => {
     fireEvent.click(screen.getByRole("button", { name: "下一页" }));
     expect(screen.getAllByRole("img")).toHaveLength(1);
     const last = screen.getByAltText("第 3 页");
+    await waitFor(() => expect(last).toHaveAttribute("src"));
     fireEvent.error(last);
     fireEvent.click(screen.getByRole("button", { name: "重试" }), { clientX: 999 });
-    expect(screen.getByAltText("第 3 页")).toHaveAttribute("src", "/api/v1/publications/7/pages/2?retry=1");
+    await waitFor(() => expect(screen.getByAltText("第 3 页")).toHaveAttribute("src", "blob:/api/v1/publications/7/pages/2"));
     expect(onProgress).toHaveBeenLastCalledWith(expect.objectContaining({ page_index: 2 }));
     props = { ...props, settings };
     rerender(<ComicReader {...props} />);
     expect(screen.getByAltText("第 3 页")).toBeInTheDocument();
   });
 
-  it("keeps a center tap after the toolbar rerenders and ignores the delayed click", () => {
+  it("keeps a center tap after the toolbar rerenders and ignores the delayed click", async () => {
     function Host() {
       const [open, setOpen] = useState(false);
       return <>
@@ -114,10 +163,10 @@ describe("ComicReader page navigation", () => {
     fireEvent.touchEnd(content, { touches: [], changedTouches: [point] });
     fireEvent.click(content, { clientX: 500, clientY: 200 });
     expect(screen.getByTestId("toolbar")).toHaveTextContent("shown");
-    expect(screen.getByAltText("第 1 页")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByAltText("第 1 页")).toHaveAttribute("src"));
   });
 
-  it("turns one page when a touch rerenders the reader before its compatibility click", () => {
+  it("turns one page when a touch rerenders the reader before its compatibility click", async () => {
     function Host() {
       const [, setTick] = useState(0);
       return <ComicReader detail={detail} settings={settings} navigationRequest={null} onProgress={vi.fn()} onCurrentPageChange={vi.fn()} onPageTurn={() => setTick((value) => value + 1)} />;
@@ -128,20 +177,20 @@ describe("ComicReader page navigation", () => {
     fireEvent.touchStart(content, { touches: [point], changedTouches: [point] });
     fireEvent.touchEnd(content, { touches: [], changedTouches: [point] });
     fireEvent.click(content, { clientX: 900, clientY: 200 });
-    expect(screen.getByAltText("第 2 页")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByAltText("第 2 页")).toHaveAttribute("src"));
     expect(screen.queryByAltText("第 3 页")).not.toBeInTheDocument();
   });
 
-  it("applies a later reading direction without reinstalling the gesture listener", () => {
+  it("applies a later reading direction without reinstalling the gesture listener", async () => {
     const props = { detail, settings, navigationRequest: null, onProgress: vi.fn(), onCurrentPageChange: vi.fn() };
     const { rerender } = render(<ComicReader {...props} />);
     const content = mockContentBounds();
     rerender(<ComicReader {...props} settings={{ ...settings, direction: "rtl" }} />);
     fireEvent.click(content, { clientX: 100, clientY: 200 });
-    expect(screen.getByAltText("第 2 页")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByAltText("第 2 页")).toHaveAttribute("src"));
   });
 
-  it("turns one spread per RTL touch and ignores its synthetic click", () => {
+  it("turns one spread per RTL touch and ignores its synthetic click", async () => {
     render(<ComicReader detail={detail} settings={{ ...settings, direction: "rtl", mode: "double" }} navigationRequest={null} onProgress={vi.fn()} onCurrentPageChange={vi.fn()} />);
     const content = document.querySelector<HTMLDivElement>(".reader-content")!;
     content.getBoundingClientRect = () => ({ left: 0, right: 1000, top: 0, bottom: 700, width: 1000, height: 700 } as DOMRect);
@@ -149,11 +198,11 @@ describe("ComicReader page navigation", () => {
     fireEvent.touchStart(content, { touches: [touch], changedTouches: [touch] });
     fireEvent.touchEnd(content, { touches: [], changedTouches: [touch] });
     fireEvent.click(content, { clientX: 900, clientY: 200 });
-    expect(screen.getByAltText("第 3 页")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByAltText("第 3 页")).toHaveAttribute("src"));
     expect(screen.queryByAltText("第 1 页")).not.toBeInTheDocument();
   });
 
-  it("restores paginated scroll and saves the position before the page hides", () => {
+  it("restores paginated scroll and saves the position before the page hides", async () => {
     const onProgress = vi.fn();
     const progress = { content_version: "v1", position: { type: "cbz" as const, page_index: 0, page_progress: 0.5, progress: 1 / 3 } };
     const { rerender } = render(<ComicReader detail={detail} progress={progress} settings={settings} navigationRequest={null} onProgress={onProgress} onCurrentPageChange={vi.fn()} />);
@@ -168,6 +217,7 @@ describe("ComicReader page navigation", () => {
     fireEvent.scroll(content);
     fireEvent(window, new Event("pagehide"));
     expect(onProgress).toHaveBeenLastCalledWith(expect.objectContaining({ page_index: 0, page_progress: 0.25 }));
+    await waitFor(() => expect(screen.getByAltText("第 1 页")).toHaveAttribute("src"));
   });
 
   it("keeps webtoon placeholders while unloading distant images", async () => {

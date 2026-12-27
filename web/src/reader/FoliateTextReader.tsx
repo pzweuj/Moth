@@ -4,7 +4,7 @@ import { api, bookFileUrl } from "../api";
 import { makeRangeLoader } from "./zipLoader";
 import { framePointToViewport, installPageGestures, type PageGestureState } from "./pageGestures";
 import { readerCss } from "./readerCss";
-import { cacheSections } from "./sectionCache";
+import { cacheSections, READER_BUFFER_BYTES } from "./sectionCache";
 import type { ReaderSettings } from "./settings";
 import type { ReaderNavigationItem, ReaderNavigationRequest } from "./navigation";
 import type { ReaderReadingState } from "./readingState";
@@ -36,7 +36,7 @@ type TextSection = {
   id: string;
   size: number;
   linear: string;
-  load: () => Promise<string>;
+  load: (options?: { signal?: AbortSignal }) => Promise<string>;
   unload: () => void;
 };
 
@@ -140,13 +140,13 @@ class TextPublication {
   readonly toc: { label: string; href: string }[];
   readonly metadata: { title: string };
   readonly dir = "ltr";
-  #blobs = new Map<string, string>();
+  #blobs = new Map<string, { url: string; bytes: number }>();
+  resourceBytes = 0;
 
   constructor(
     private readonly detail: BookDetail,
     private readonly encoding: string,
     private readonly signal: AbortSignal,
-    private readonly onVersion: (version: string) => void,
   ) {
     this.metadata = { title: detail.title };
     this.sections = detail.chapters.map((chapter) => {
@@ -155,7 +155,7 @@ class TextPublication {
         id,
         size: Math.max(1, chapter.character_count),
         linear: "yes",
-        load: () => this.load(id),
+        load: (options) => this.load(id, options?.signal ?? this.signal),
         unload: () => this.unload(id),
       };
     });
@@ -183,34 +183,37 @@ class TextPublication {
   async getCover(): Promise<Blob | null> { return null; }
 
   destroy(): void {
-    for (const url of this.#blobs.values()) URL.revokeObjectURL(url);
-    this.#blobs.clear();
+    for (const id of this.#blobs.keys()) this.unload(id);
   }
 
-  async load(id: string): Promise<string> {
+  async load(id: string, signal: AbortSignal): Promise<string> {
     if (this.signal.aborted) throw new DOMException("阅读器已关闭", "AbortError");
     const cached = this.#blobs.get(id);
-    if (cached) return cached;
+    if (cached) return cached.url;
     const chapter = await api.chapter(
       this.detail.id,
       Number(id),
       this.encoding === "auto" ? undefined : this.encoding,
-      this.signal,
+      signal,
     );
     if (this.signal.aborted) throw new DOMException("阅读器已关闭", "AbortError");
-    this.onVersion(chapter.content_version);
+    signal.throwIfAborted();
+    if (chapter.content_version !== this.detail.content_version) throw new Error("书籍已更新，请重新打开");
     const title = chapter.title.trim();
     const heading = title ? `<h1 class="txt-title" id="chapter-start">${escapeHtml(title)}</h1>\n` : "";
     const html = `<!doctype html><html><head><meta charset="utf-8"><style>body{white-space:normal}.txt-body{white-space:pre-wrap}h1.txt-title{margin-top:0}</style></head><body>${heading}<div class="txt-body">${escapeHtml(chapter.text)}</div></body></html>`;
-    const url = URL.createObjectURL(new Blob([html], { type: "text/html" }));
-    this.#blobs.set(id, url);
+    const blob = new Blob([html], { type: "text/html" });
+    const url = URL.createObjectURL(blob);
+    this.resourceBytes += blob.size;
+    this.#blobs.set(id, { url, bytes: blob.size });
     return url;
   }
 
   unload(id: string): void {
-    const url = this.#blobs.get(id);
-    if (!url) return;
-    URL.revokeObjectURL(url);
+    const entry = this.#blobs.get(id);
+    if (!entry) return;
+    URL.revokeObjectURL(entry.url);
+    this.resourceBytes -= entry.bytes;
     this.#blobs.delete(id);
   }
 }
@@ -295,7 +298,6 @@ export function FoliateTextReader({ detail, progress, settings, theme, encoding,
   const settingsRef = useRef(settings);
   const themeRef = useRef(theme);
   const onProgressRef = useRef(onProgress);
-  const textVersionRef = useRef(detail.content_version);
   const onNavigationChangeRef = useRef(onNavigationChange);
   const onReadingStateChangeRef = useRef(onReadingStateChange);
   const onAdvanceAtEndRef = useRef(onAdvanceAtEnd);
@@ -383,7 +385,7 @@ export function FoliateTextReader({ detail, progress, settings, theme, encoding,
             character_offset: offset,
             encoding,
             progress: overallProgress,
-          }, textVersionRef.current);
+          }, detail.content_version);
         }
         onNavigationChangeRef.current(toNavigationItems(tocRef.current), tocHref || `#${sectionIndex}`);
         return;
@@ -416,8 +418,11 @@ export function FoliateTextReader({ detail, progress, settings, theme, encoding,
 
       let book: FoliateBook;
       if (isTxt) {
-        publication = new TextPublication(detail, encoding, controller.signal, (version) => {
-          textVersionRef.current = version;
+        publication = new TextPublication(detail, encoding, controller.signal);
+        sectionCache = cacheSections(publication.sections, false, {
+          ahead: 5,
+          resourceBudget: READER_BUFFER_BYTES,
+          getResourceBytes: () => publication?.resourceBytes ?? 0,
         });
         publicationRef.current = publication;
         book = publication as unknown as FoliateBook;
@@ -426,12 +431,12 @@ export function FoliateTextReader({ detail, progress, settings, theme, encoding,
         onNavigationChangeRef.current(toNavigationItems(items), "");
       } else {
         loader = await withTimeout(
-          makeRangeLoader(bookFileUrl(detail.id), controller.signal, detail.content_version),
+          makeRangeLoader(bookFileUrl(detail.id), controller.signal, detail.content_version, () => sectionCache?.signal),
           "读取 EPUB 资源超时，请重试",
         );
         if (cancelled) return;
         setLoadingStage("解析书籍");
-        epub = await withTimeout(new EPUB(loader).init(), "解析 EPUB 失败或超时，请重试");
+        epub = await withTimeout(new EPUB(loader, { resourceBudget: READER_BUFFER_BYTES }).init(), "解析 EPUB 失败或超时，请重试");
         if (cancelled) { epub.destroy(); return; }
         sectionCache = cacheSections(epub.sections, epub.rendition?.layout === "pre-paginated", {
           getResourceBytes: () => epub?.resourceBytes ?? 0,

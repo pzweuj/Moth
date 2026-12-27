@@ -129,7 +129,7 @@ export const api = {
   book: (id: number, encoding?: string, signal?: AbortSignal) => request<BookDetail>(`/publications/${id}${encoding ? `?encoding=${encodeURIComponent(encoding)}` : ""}`, { signal }),
   progress: (id: number, signal?: AbortSignal) => request<ProgressBody | null>(`/publications/${id}/progress`, { signal }),
   saveProgress: (id: number, value: ProgressWrite, options: { keepalive?: boolean } = {}) => request<ProgressBody>(`/publications/${id}/progress`, { method: "PUT", body: JSON.stringify(value), keepalive: options.keepalive }),
-  chapter: (id: number, index: number, encoding?: string, signal?: AbortSignal) => request<ChapterContent>(`/publications/${id}/chapters/${index}${encoding ? `?encoding=${encodeURIComponent(encoding)}` : ""}`, { signal }),
+  chapter: (id: number, index: number, encoding?: string, signal?: AbortSignal) => request<ChapterContent>(`/publications/${id}/chapters/${index}${encoding ? `?encoding=${encodeURIComponent(encoding)}` : ""}`, { signal, cache: "no-store" }),
   conversion: (id: number, signal?: AbortSignal) => request<ConversionResponse>(`/publications/${id}/conversion`, { signal }),
   startConversion: (id: number, signal?: AbortSignal) => request<ConversionResponse>(`/publications/${id}/conversion`, { method: "POST", signal }),
   scan: () => request<void>("/scan", { method: "POST" }),

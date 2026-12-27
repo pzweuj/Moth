@@ -101,7 +101,7 @@ export function ReaderPage({ theme, onToggleTheme }: Props) {
   const completionBusyRef = useRef(false);
   const advancingRef = useRef(false);
   activePublicationIdRef.current = id;
-  const { save: saveProgress, flush, error: progressError, retry: retrySave } = useProgressSaver({
+  const { save: saveProgress, flush, error: progressError, retry: retrySave, offline } = useProgressSaver({
     publicationId: id,
     contentVersion: detail?.content_version ?? "",
   });
@@ -393,7 +393,9 @@ export function ReaderPage({ theme, onToggleTheme }: Props) {
     </header>
     {settingsOpen && <ReaderSettingsPanel detail={detail} settings={settings} setSettings={setSettings} comicSettings={comicSettings} setComicSettings={setComicSettings} encoding={encoding} onEncodingChange={onEncodingChange} text={text} />}
     {navigationOpen && <ReaderNavigationDrawer items={navigationItems} activeId={activeNavigationId} kind={text ? "chapters" : "pages"} columns={comicSettings.mode === "webtoon" ? 1 : 3} onSelect={selectNavigation} onClose={() => setNavigationOpen(false)} />}
-    {progressError && <div className="reader-save-status" role="status">{progressError}<button className="reader-control-button" type="button" onClick={() => void retrySave()}>重试保存</button></div>}
+    {offline
+      ? <div className="reader-offline" role="status">网络已断开，可继续阅读已加载的内容。联网后将自动同步进度。</div>
+      : progressError && <div className="reader-save-status" role="status">{progressError}<button className="reader-control-button" type="button" onClick={() => void retrySave()}>重试保存</button></div>}
     {text
       ? <FoliateTextReader key={`${detail.id}:${detail.content_version}`} detail={detail} progress={progress} settings={settings} theme={theme} encoding={encoding} navigationRequest={navigationRequest} onProgress={save} onNavigationChange={(items, activeId) => { setTextNavigation(items); if (activeId) setActiveNavigationId(activeId); }} onReadingStateChange={setReadingState} onAdvanceAtEnd={finishReading} onCenterTap={toggleToolbar} onPageTurn={hideToolbar} keyboardEnabled={() => !settingsOpen && !navigationOpen} onKeyboardAction={onKeyboardAction} />
       : <ComicReader key={`${detail.id}:${detail.content_version}`} detail={detail} progress={progress} settings={comicSettings} navigationRequest={navigationRequest} onCurrentPageChange={(page) => setActiveNavigationId(String(page))} onProgress={save} onReadingStateChange={setReadingState} onAdvanceAtEnd={finishReading} onCenterTap={toggleToolbar} onPageTurn={hideToolbar} keyboardEnabled={() => !settingsOpen && !navigationOpen} onKeyboardAction={onKeyboardAction} />}
